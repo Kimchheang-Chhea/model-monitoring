@@ -1,0 +1,1 @@
+{"port":8090,"interval_seconds":5,"retention_days":90,"endpoints":{"mt":"http://127.0.0.1:8084/metrics","llm":"http://127.0.0.1:8081/metrics","chatbot_health":"http://127.0.0.1:8082/health","gateway_metrics":"http://127.0.0.1:8080/metrics"}}
