@@ -9,6 +9,11 @@ Access using an SSH tunnel from your PC: `ssh -N -L 8090:127.0.0.1:8090 USER@SER
 ## Preview
 `python3 app.py --demo` serves simulated data at localhost:8090; demo history is isolated. For live mode without systemd, run `python3 app.py` in the foreground. Change endpoints and port in config.json. Default MT 8084, vLLM 8081, chatbot health 8082, gateway metrics 8080. Optional authorized gateway token: copy .env.example to .env, chmod 600, and set LITELLM_API_KEY; systemd loads it. Gateway currently reports endpoint availability only, not usage analytics.
 
+## Dashboard
+Search by model name or type, filter by status, and select a model to view its metrics and history. The history range controls the charts and CSV export. Open Infrastructure for GPU history, processes, service availability, and container resources.
+
+To display another model, add its collector snapshot key to the `models` array in `index.html` and reuse the translation or inference metric profile where applicable. The collector must emit that key in latest and historical snapshots. The supplied collector supports the two existing endpoints.
+
 ## Operations
 `systemctl --user status model-monitoring`; `journalctl --user -u model-monitoring -f`; `bash update.sh` after cloning from GitHub; `bash uninstall.sh` stops only monitoring and preserves data. SQLite snapshots in data/metrics.db; 90-day default retention, five-second polling. CSV export is downsampled to at most about 720 snapshots per selected time range, not a raw request log. Storage depends on container count and payload size; deletion makes pages reusable but does not shrink the database file automatically. Keep at least several GB free and monitor disk usage. No historical per-request data can be recovered from cumulative counters.
 

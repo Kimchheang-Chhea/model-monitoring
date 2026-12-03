@@ -1,10 +1,367 @@
-<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Model Monitoring</title><style>
-:root{color-scheme:dark;--bg:#0b1220;--panel:#121d30;--line:#26354a;--text:#eef4ff;--muted:#9caec6;--accent:#56ddc2}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px system-ui,sans-serif}main{max-width:1450px;margin:auto;padding:30px}header,.row{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}h1{font-size:29px;margin:0;letter-spacing:-1px}h2{font-size:17px;margin:0 0 15px}p{color:var(--muted)}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:14px;margin:16px 0}.panel,.metric{border:1px solid var(--line);background:var(--panel);border-radius:15px;padding:18px}.metric span{display:block;color:var(--muted);font-size:12px;margin-bottom:8px}.metric strong{font-size:25px;font-weight:650;letter-spacing:-.7px}.columns{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:16px;margin:16px 0}.tag{font-size:12px;color:var(--accent)}.bad{color:#ffb47e}button,select,a.button{border:1px solid var(--line);border-radius:8px;padding:9px 12px;background:var(--panel);color:var(--text);text-decoration:none;cursor:pointer}table{border-collapse:collapse;width:100%;font-size:13px}td,th{padding:10px;text-align:left;border-bottom:1px solid var(--line);overflow-wrap:anywhere}th{color:var(--muted)}.scroll{overflow:auto}canvas{width:100%;height:190px;display:block}.legend{color:var(--muted);font-size:12px}.sub{color:var(--muted);font-size:12px}.bar{height:8px;background:var(--line);border-radius:8px;overflow:hidden}.bar i{display:block;height:100%;background:var(--accent)}@media(max-width:600px){main{padding:15px}}body.light{color-scheme:light;--bg:#f2f5fa;--panel:#fff;--line:#dbe2eb;--text:#152238;--muted:#53657c;--accent:#087f70}
-</style><main><header><div><div class="tag">● INFRASTRUCTURE / MODEL TELEMETRY</div><h1>Model Monitoring</h1><p>Model performance &amp; infrastructure monitoring</p></div><div class="row"><span id="stamp" class="sub">Connecting…</span><button id="theme">Light / dark</button><select id="range"><option value="1">Last hour</option><option value="24" selected>Last 24 hours</option><option value="168">Last 7 days</option><option value="720">Last 30 days</option><option value="2160">Last 90 days</option></select><a class="button" id="export" href="/api/export?hours=24" download="metrics.csv">Export CSV</a></div></header><p id="notice"></p><div id="overview" class="grid"></div><div class="columns"><section class="panel"><div class="row"><h2>Machine translation</h2><span id="mtstatus" class="tag"></span></div><div id="mt" class="grid"></div><div class="sub">Latency and errors are not exposed by the current MT endpoint.</div></section><section class="panel"><div class="row"><h2>Gemma 4 · inference</h2><span id="llmstatus" class="tag"></span></div><div id="llm" class="grid"></div><div id="warning" class="bad"></div><div class="sub">Latency statistics are cumulative since engine startup; percentiles are histogram estimates.</div></section></div><div class="columns"><section class="panel"><h2>Request rate · requests/s</h2><canvas id="requests"></canvas><div class="legend">● Teal: translation &nbsp; ● Violet: LLM</div></section><section class="panel"><h2>GPU utilization · %</h2><canvas id="gpuplot"></canvas><div class="legend">● Teal: compute utilization</div></section><section class="panel"><h2>LLM token rate · tokens/s</h2><canvas id="tokens"></canvas><div class="legend">● Teal: input &nbsp; ● Violet: output</div></section><section class="panel"><h2>LLM cumulative latency · seconds</h2><canvas id="latency"></canvas><div class="legend">● Teal: mean end-to-end &nbsp; ● Violet: mean first token</div></section></div><div class="columns"><section class="panel"><h2>GPU processes</h2><div class="scroll" id="processes"></div></section><section class="panel"><h2>Service availability</h2><div id="services"></div><p class="sub">Chatbot health path is configurable. Gateway metrics are optional; authentication may be required.</p></section></div><section class="panel"><h2>Containers · live resources</h2><div class="scroll" id="containers"></div></section><p class="sub">Read-only monitoring • No prompts or responses stored • History starts at installation • Counters can reset on service restart.</p></main><script>
-const $=id=>document.getElementById(id), esc=x=>String(x??'—').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])), fmt=(v,d=0,u='')=>v==null?'—':Number(v).toLocaleString(undefined,{maximumFractionDigits:d})+u;
-function cards(id,a){$(id).innerHTML=a.map(([k,v])=>`<div class="metric"><span>${esc(k)}</span><strong>${esc(v)}</strong></div>`).join('')}
-function table(id,headers,rows){$(id).innerHTML='<table><thead><tr>'+headers.map(x=>`<th>${esc(x)}</th>`).join('')+'</tr></thead><tbody>'+rows.map(r=>'<tr>'+r.map(x=>`<td>${esc(x)}</td>`).join('')+'</tr>').join('')+'</tbody></table>'}
-function show(s){if(!s.ts)return;let m=s.mt,l=s.llm,g=s.gpu.devices?.[0]||{},sys=s.system; $('stamp').textContent='Updated '+new Date(s.ts*1000).toLocaleTimeString();$('notice').textContent=s.demo?'DEMO MODE — simulated metrics':Date.now()/1000-s.ts>30?'Warning: collector data is stale.':'';cards('overview',[['GPU utilization',fmt(g.util_pct,1,'%')],['GPU memory',g.used_mib==null?'—':fmt(g.used_mib/1024,2,' GiB')+' / '+fmt(g.total_mib/1024,1)],['GPU temperature',fmt(g.temp_c,0,' °C')],['GPU power',fmt(g.power_w,1,' W')],['System RAM',sys.ram_used_mib==null?'—':fmt(sys.ram_used_mib/1024,1,' GiB')],['CPU load (1m)',fmt(sys.load_1m,2)]]);$('mtstatus').textContent=m.status;$('llmstatus').textContent=l.status;cards('mt',[['Requests (cumulative)',fmt(m.requests)],['Batches',fmt(m.batches)],['Queue',fmt(m.queue_size)],['Requests/s',fmt(m.requests_rate,2)],['GPU allocated',fmt(m.gpu_allocated_gib,2,' GiB')],['GPU reserved',fmt(m.gpu_reserved_gib,2,' GiB')]]);cards('llm',[['Completed requests',fmt(l.requests)],['Input tokens',fmt(l.input_tokens)],['Output tokens',fmt(l.output_tokens)],['TTFT mean',fmt(l.ttft_mean_s,3,' s')],['End-to-end mean',fmt(l.latency_mean_s,2,' s')],['End-to-end P95',fmt(l.latency_p95_s,2,' s')],['Decode estimate',fmt(l.decode_tps,1,' t/s')],['KV cache',fmt(l.kv_pct,1,'%')],['Prefix cache hit',fmt(l.cache_hit_pct,1,'%')],['Running / waiting',fmt(l.running)+' / '+fmt(l.waiting)],['Length limited',fmt(l.length)],['Errors / aborted',fmt(l.error)+' / '+fmt(l.abort)]]);$('warning').textContent=l.timing_warning?'Invalid queue timing detected; queue/prefill/inference timing averages excluded.':'';table('processes',['PID','Process','Memory MiB'],(s.gpu.processes||[]).map(x=>[x.pid,x.name,x.memory_mib]));table('containers',['Container','CPU','RAM','Network I/O'],(s.docker.items||[]).map(x=>[x.Name,x.CPUPerc,x.MemUsage,x.NetIO]));table('services',['Service','State','Detail'],['mt','llm','chatbot','gateway','gpu','docker','system'].map(k=>[k,s[k].status,s[k].detail||'']));}
-function chart(id,h,accessors){const c=$(id),w=c.clientWidth,H=190,dpr=devicePixelRatio||1;c.width=w*dpr;c.height=H*dpr;const ctx=c.getContext('2d');ctx.scale(dpr,dpr);const vals=h.flatMap(s=>accessors.map(f=>f(s))).filter(v=>v!=null&&Number.isFinite(v));const max=Math.max(1,...vals),left=44,right=w-12,top=12,bottom=H-24;ctx.font='11px system-ui';ctx.fillStyle=getComputedStyle(document.body).getPropertyValue('--muted');ctx.strokeStyle=getComputedStyle(document.body).getPropertyValue('--line');for(let i=0;i<=4;i++){let y=bottom-(bottom-top)*i/4;ctx.beginPath();ctx.moveTo(left,y);ctx.lineTo(right,y);ctx.stroke();ctx.fillText((max*i/4).toPrecision(2),2,y+4)}if(!h.length||!vals.length){ctx.fillText('No historical samples yet',left+12,90);return}const first=h[0].ts,last=h[h.length-1].ts;accessors.forEach((f,j)=>{ctx.strokeStyle=['#36c9ab','#9585fc'][j];ctx.lineWidth=2;ctx.beginPath();let started=false;h.forEach(s=>{let v=f(s);if(v==null||!Number.isFinite(v)){started=false;return}let x=left+(right-left)*(s.ts-first)/Math.max(1,last-first),y=bottom-(bottom-top)*v/max;if(started)ctx.lineTo(x,y);else{ctx.moveTo(x,y);started=true}});ctx.stroke()});ctx.fillText(new Date(first*1000).toLocaleString(),left,H-6);}
-let busy=false;async function refresh(){if(busy)return;busy=true;try{let s=await fetch('/api/latest').then(r=>r.json());show(s);let h=await fetch('/api/history?hours='+$('range').value).then(r=>r.json());chart('requests',h,[s=>s.mt.requests_rate,s=>s.llm.requests_rate]);chart('gpuplot',h,[s=>s.gpu.devices?.[0]?.util_pct]);chart('tokens',h,[s=>s.llm.input_tokens_rate,s=>s.llm.output_tokens_rate]);chart('latency',h,[s=>s.llm.latency_mean_s,s=>s.llm.ttft_mean_s]);}catch(e){$('notice').textContent='Dashboard connection unavailable';}finally{busy=false}}$('range').onchange=()=>{$('export').href='/api/export?hours='+$('range').value;refresh()};$('theme').onclick=()=>{document.body.classList.toggle('light');refresh()};refresh();setInterval(refresh,5000);
-</script></html>
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Model Monitoring</title>
+<style>
+:root{color-scheme:light;--bg:#f3f6f7;--surface:#fff;--ink:#14242b;--muted:#50636c;--line:#dce5e8;--accent:#08786b;--soft:#e5f4ef;--warn:#9a5218;--purple:#7653c2}
+body.dark{color-scheme:dark;--bg:#111b20;--surface:#19262d;--ink:#edf6f7;--muted:#a5b9c1;--line:#34454e;--accent:#7adac5;--soft:#243d39;--warn:#ffc18a;--purple:#b59af5}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.45 system-ui,sans-serif}h1,h2,h3,p,dl,dd{margin:0}h1{font-size:clamp(25px,4vw,34px);letter-spacing:-.045em}h2{font-size:17px;letter-spacing:-.02em}h3{font-size:14px}small,.muted{color:var(--muted)}a{color:inherit}button,input,select,.button{font:inherit;color:inherit;background:var(--surface);border:1px solid var(--line);border-radius:7px;padding:7px 10px;min-height:36px}button,select,.button,summary{cursor:pointer}.button{text-decoration:none;display:inline-flex;align-items:center}button:hover,.button:hover{border-color:var(--accent)}:focus-visible{outline:2px solid var(--accent);outline-offset:2px}[hidden]{display:none!important}
+header{background:var(--surface);border-bottom:1px solid var(--line)}.bar,main{max-width:1320px;margin:auto;padding-inline:clamp(14px,3vw,36px)}.bar{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;min-height:55px}.brand{display:flex;align-items:center;gap:9px;font-weight:700}.mark{display:grid;place-items:center;width:25px;height:25px;border-radius:7px;color:var(--accent);background:var(--soft)}nav,.toolbar,.row{display:flex;flex-wrap:wrap;align-items:center;gap:8px}nav a{padding:8px;text-decoration:none;color:var(--muted)}nav a:hover{color:var(--accent)}main{padding-block:22px 30px}.intro,.heading{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px}.intro{margin-bottom:13px}.notice{color:var(--warn);margin-bottom:12px}.overview{margin-bottom:16px}.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,125px),1fr));gap:8px}.metric{min-width:0;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--surface)}dt{font-size:12px;color:var(--muted)}dd{margin-top:4px;font-size:17px;font-weight:680;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.workspace{display:grid;grid-template-columns:minmax(275px,1fr) minmax(0,1.8fr);gap:14px;align-items:start}.panel{background:var(--surface);border:1px solid var(--line);border-radius:11px;min-width:0;overflow:hidden}.heading{padding:13px 15px;border-bottom:1px solid var(--line)}.content{padding:13px 15px;display:grid;gap:12px}.filters{display:flex;gap:7px;padding:12px 15px}.filters input{width:100%;min-width:0}.filters select{max-width:45%}.model-list{margin:0;padding:0 8px 8px;list-style:none;max-height:350px;overflow:auto;scrollbar-gutter:stable}.model-list button{width:100%;text-align:left;display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:10px;border-color:transparent;padding:9px 8px}.model-list button[aria-pressed=true]{background:var(--soft);border-color:var(--accent)}.model-list strong,.model-list small{display:block;overflow-wrap:anywhere}.status{white-space:nowrap;color:var(--muted);font-size:12px}.status::before{content:"";display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:6px;background:currentColor;vertical-align:1px}.status.online{color:var(--accent)}.status.restricted,.status.unavailable{color:var(--warn)}.empty{padding:10px 15px;color:var(--muted)}
+.charts,.infrastructure{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.plot{min-width:0;border:1px solid var(--line);border-radius:8px;padding:10px}.legend{display:flex;flex-wrap:wrap;gap:4px 12px;font-size:11px;color:var(--muted)}.legend span::before{content:"";display:inline-block;width:9px;height:3px;margin-right:5px;vertical-align:3px;background:var(--accent)}.legend span:nth-child(2)::before{background:var(--purple)}canvas{display:block;width:100%;height:132px;margin-top:5px}details{margin-top:14px}summary{padding:13px 15px;font-weight:650}details[open] summary{border-bottom:1px solid var(--line)}.scroll{overflow:auto}table{width:100%;border-collapse:collapse;font-size:13px;text-align:left}th,td{padding:6px 8px;border-bottom:1px solid var(--line)}th{color:var(--muted);font-weight:600}.wide{grid-column:1/-1}footer{margin-top:14px}
+@media(max-width:760px){.workspace{grid-template-columns:minmax(0,1fr)}.model-list{max-height:220px}}@media(max-width:510px){.charts,.infrastructure{grid-template-columns:minmax(0,1fr)}.toolbar{width:100%}.filters{flex-wrap:wrap}.filters select{max-width:none}}
+</style>
+</head>
+<body>
+<header><div class="bar">
+  <div class="brand"><span class="mark" aria-hidden="true">▥</span> Model Monitoring</div>
+  <nav aria-label="Dashboard"><a href="#overview">Overview</a><a href="#models">Models</a><a href="#infrastructure">Infrastructure</a><button id="theme" type="button" aria-pressed="false">Dark mode</button></nav>
+</div></header>
+<main>
+  <section id="overview" class="overview" aria-labelledby="title">
+    <div class="intro"><div><h1 id="title">Fleet overview</h1><p id="stamp" class="muted">Connecting…</p></div>
+      <div class="toolbar">
+        <select id="range" aria-label="History range"><option value="1">Last hour</option><option value="24" selected>Last 24 hours</option><option value="168">Last 7 days</option><option value="720">Last 30 days</option><option value="2160">Last 90 days</option></select>
+        <a class="button" id="export" href="/api/export?hours=24" download="metrics.csv">Export CSV</a>
+      </div>
+    </div>
+    <p id="notice" class="notice" role="status" hidden></p>
+    <dl id="summary" class="metrics"></dl>
+  </section>
+  <section class="workspace" id="models" aria-label="Models">
+    <div class="panel">
+      <div class="heading"><h2>Models</h2><small id="count" aria-live="polite"></small></div>
+      <div class="filters">
+        <input id="search" type="search" aria-label="Search models" placeholder="Search models">
+        <select id="statusFilter" aria-label="Model status"><option value="">All statuses</option><option value="online">Online</option><option value="unavailable">Unavailable</option><option value="restricted">Restricted</option></select>
+      </div>
+      <ul class="model-list" id="modelList"></ul>
+      <p class="empty" id="modelEmpty" hidden>No models match your filters.</p>
+    </div>
+    <section class="panel" id="modelDetail" aria-labelledby="modelTitle">
+      <div class="heading"><h2 id="modelTitle">Model details</h2><span id="modelStatus"></span></div>
+      <div class="content" id="modelContent">
+        <dl class="metrics" id="modelMetrics"></dl>
+        <p class="notice" id="warning" hidden></p>
+        <div class="charts" id="modelCharts"></div>
+        <small id="modelNote"></small>
+      </div>
+    </section>
+  </section>
+  <details class="panel" id="infrastructure">
+    <summary>Infrastructure</summary>
+    <div class="content infrastructure">
+      <div><h3>GPU utilization</h3><canvas id="gpuplot" role="img" aria-label="First GPU utilization over time, percent"></canvas></div>
+      <div><h3>Service availability</h3><div class="scroll" id="services"></div></div>
+      <div><h3>GPU processes</h3><div class="scroll" id="processes"></div></div>
+      <div><h3>Container resources</h3><div class="scroll" id="containers"></div></div>
+    </div>
+  </details>
+  <footer><small>Read-only monitoring · Counters can reset on service restart.</small></footer>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const escapeHtml = value => String(value ?? '—').replace(/[&<>"']/g, char => ({
+  '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'
+})[char]);
+const format = (value, digits = 0, unit = '') => Number.isFinite(value)
+  ? value.toLocaleString(undefined, {maximumFractionDigits: digits}) + unit : '—';
+const ratio = (a, b) => [format(a), format(b)].join(' / ');
+const memory = (used, total) => [used, total].map(value => format(Number.isFinite(value) ? value / 1024 : null, 1, ' GiB')).join(' / ');
+const requestChart = ['Request rate', 'requests/s', [['Requests', 'requests_rate']]];
+const translation = {
+  type:'Translation', note:'The translation endpoint does not expose latency or errors.',
+  metrics:[
+    ['Requests','requests'], ['Batches','batches'], ['Queue','queue_size'], ['Requests/s','requests_rate',2],
+    ['GPU allocated','gpu_allocated_gib',2,' GiB'], ['GPU reserved','gpu_reserved_gib',2,' GiB']
+  ],
+  charts:[requestChart]
+};
+const inference = {
+  type:'vLLM inference', note:'Latency is cumulative since engine startup. P95 is estimated from histogram buckets.',
+  metrics:[
+    ['Completed requests','requests'], ['Requests/s','requests_rate',2], ['Input tokens','input_tokens'], ['Output tokens','output_tokens'],
+    ['TTFT mean','ttft_mean_s',3,' s'], ['End-to-end mean','latency_mean_s',2,' s'], ['End-to-end P95','latency_p95_s',2,' s'],
+    ['Decode estimate','decode_tps',1,' t/s'], ['KV cache','kv_pct',1,'%'], ['Prefix cache hit','cache_hit_pct',1,'%'],
+    ['Running / waiting', data => ratio(data.running, data.waiting)], ['Length limited','length'],
+    ['Errors / aborted', data => ratio(data.error, data.abort)]
+  ],
+  charts:[requestChart,
+    ['Token rate','tokens/s',[['Input','input_tokens_rate'],['Output','output_tokens_rate']]],
+    ['Cumulative latency','seconds',[['End-to-end mean','latency_mean_s'],['Mean first token','ttft_mean_s']]]
+  ]
+};
+// Each entry maps one collector snapshot key to its display metadata and metric profile.
+const models = [
+  {id:'mt', name:'Machine translation', ...translation},
+  {id:'llm', name:'Gemma 4', ...inference}
+];
+const statusLabels = {online:'Online', unavailable:'Unavailable', restricted:'Restricted'};
+let latest = {};
+let samples = [];
+let selected = models[0].id;
+let chartModel;
+let busy = false;
+let historyVersion = 0;
+let connectionError = '';
+let directorySignature;
+
+function metrics(id, entries) {
+  $(id).innerHTML = entries.map(([label, value]) =>
+    `<div class="metric"><dt>${escapeHtml(label)}</dt><dd>${escapeHtml(value)}</dd></div>`
+  ).join('');
+}
+
+function modelData(model, snapshot = latest) {
+  return snapshot[model.id] || {};
+}
+
+function statusMarkup(value) {
+  const status = Object.hasOwn(statusLabels, value) ? value : 'pending';
+  return `<span class="status ${status}">${statusLabels[status] || 'Awaiting data'}</span>`;
+}
+
+function renderModels() {
+  const query = $('search').value.trim().toLowerCase();
+  const filter = $('statusFilter').value;
+  const visible = models.filter(model => `${model.name} ${model.type} ${model.id}`.toLowerCase().includes(query)
+    && (!filter || modelData(model).status === filter));
+  if (!visible.some(model => model.id === selected)) selected = visible[0]?.id;
+  const signature = JSON.stringify([selected, visible.map(model => [model.id, modelData(model).status])]);
+  if (signature !== directorySignature) {
+    directorySignature = signature;
+    // Reuse model buttons so live updates preserve keyboard focus.
+    const existing = new Map(Array.from($('modelList').children, item => [item.dataset.model, item]));
+    let anchor = $('modelList').firstElementChild;
+    for (const model of visible) {
+      let item = existing.get(model.id);
+      if (!item) {
+        item = document.createElement('li');
+        item.dataset.model = model.id;
+        item.innerHTML = `<button type="button"><span><strong>${escapeHtml(model.name)}</strong><small>${escapeHtml(model.type)}</small></span><span class="state"></span></button>`;
+        item.firstElementChild.onclick = () => {
+          selected = model.id;
+          renderModels();
+        };
+      }
+      item.firstElementChild.setAttribute('aria-pressed', model.id === selected);
+      const status = modelData(model).status;
+      const state = item.querySelector('.state');
+      if (state.dataset.status !== String(status)) {
+        state.dataset.status = String(status);
+        state.innerHTML = statusMarkup(status);
+      }
+      if (item !== anchor) $('modelList').insertBefore(item, anchor);
+      anchor = item.nextElementSibling;
+      existing.delete(model.id);
+    }
+    for (const item of existing.values()) item.remove();
+    $('count').textContent = `${visible.length} of ${models.length}`;
+    $('modelEmpty').hidden = visible.length > 0;
+  }
+  renderModelDetail(visible.find(model => model.id === selected));
+}
+
+function renderModelDetail(model) {
+  $('modelContent').hidden = !model;
+  $('modelTitle').textContent = model?.name || 'Model details';
+  const data = model ? modelData(model) : {};
+  $('modelStatus').innerHTML = model ? statusMarkup(data.status) : '';
+  if (!model) return;
+  metrics('modelMetrics', model.metrics.map(([title, key, digits, unit]) =>
+    [title, typeof key === 'function' ? key(data) : format(data[key], digits, unit)]
+  ));
+  $('warning').hidden = !data.detail && !data.timing_warning;
+  $('warning').textContent = data.detail || 'Invalid timing detected. Queue, prefill and inference timing averages are excluded.';
+  $('modelNote').textContent = model.note;
+  if (chartModel !== model.id) {
+    chartModel = model.id;
+    $('modelCharts').innerHTML = model.charts.map(([title, unit, series], index) => `
+      <div class="plot"><h3>${escapeHtml(title)} <small>· ${escapeHtml(unit)}</small></h3>
+        <canvas id="modelChart${index}" role="img" aria-label="${escapeHtml(title)} over time, ${escapeHtml(unit)}"></canvas>
+        <div class="legend">${series.map(([label]) => `<span>${escapeHtml(label)}</span>`).join('')}</div>
+      </div>`).join('');
+  }
+  drawCharts();
+}
+
+function table(id, headers, rows, emptyMessage) {
+  $(id).innerHTML = rows.length ? `<table><thead><tr>${headers.map(header =>
+    `<th scope="col">${escapeHtml(header)}</th>`).join('')}</tr></thead><tbody>${rows.map(row =>
+    `<tr>${row.map(cell => `<td>${escapeHtml(cell)}</td>`).join('')}</tr>`).join('')}</tbody></table>`
+    : `<p class="muted">${escapeHtml(emptyMessage)}</p>`;
+}
+
+function renderOverview() {
+  const gpu = latest.gpu?.devices?.[0] || {};
+  const system = latest.system || {};
+  const online = models.filter(model => modelData(model).status === 'online').length;
+  $('stamp').textContent = latest.ts ? `Updated ${new Date(latest.ts * 1000).toLocaleTimeString()}` : 'Waiting for the first sample…';
+  metrics('summary', [
+    ['Models online', latest.ts ? `${online} / ${models.length}` : '—'], ['GPU utilization',format(gpu.util_pct,1,'%')],
+    ['GPU memory',memory(gpu.used_mib,gpu.total_mib)], ['GPU temperature',format(gpu.temp_c,0,' °C')],
+    ['GPU power',format(gpu.power_w,1,' W')], ['System RAM',memory(system.ram_used_mib,system.ram_total_mib)],
+    ['CPU load · 1m',format(system.load_1m,2)]
+  ]);
+  const services = [...models.map(model => [model.id, model.name]), ['chatbot','Chatbot'],
+    ['gateway','Gateway'], ['gpu','GPU'], ['docker','Docker'], ['system','System']];
+  table('services',['Service','Status','Detail'],services.map(([key,label]) =>
+    [label,statusLabels[latest[key]?.status] || 'Awaiting data',latest[key]?.detail || '—']));
+  table('processes',['PID','Process','Memory MiB'],(latest.gpu?.processes || []).map(row =>
+    [row.pid,row.name,row.memory_mib]), latest.gpu?.status === 'online' ? 'No GPU processes reported.' : 'GPU process data unavailable.');
+  table('containers',['Container','CPU','RAM','Network I/O'],(latest.docker?.items || []).map(row =>
+    [row.Name,row.CPUPerc,row.MemUsage,row.NetIO]), latest.docker?.status === 'online' ? 'No containers reported.' : 'Container data unavailable.');
+}
+
+function chart(canvas, accessors) {
+  const width = canvas.clientWidth;
+  if (!width) return;
+  const height = canvas.clientHeight;
+  const scale = window.devicePixelRatio || 1;
+  canvas.width = width * scale;
+  canvas.height = height * scale;
+  const ctx = canvas.getContext('2d');
+  ctx.scale(scale, scale);
+  const colors = getComputedStyle(document.body);
+  const series = accessors.map(read => samples.map(read));
+  const values = series.flat().filter(Number.isFinite);
+  ctx.font = '10px system-ui';
+  ctx.fillStyle = colors.getPropertyValue('--muted');
+  if (!values.length) {
+    ctx.fillText('No history for this range', 4, 20);
+    return;
+  }
+  const max = Math.max(1, ...values);
+  const left = 38, right = width - 6, bottom = height - 20, top = 8;
+  ctx.strokeStyle = colors.getPropertyValue('--line');
+  for (let tick = 0; tick <= 3; tick++) {
+    const y = bottom - tick * (bottom - top) / 3;
+    ctx.beginPath();
+    ctx.moveTo(left, y);
+    ctx.lineTo(right, y);
+    ctx.stroke();
+    ctx.fillText((max * tick / 3).toPrecision(2), 0, y + 3);
+  }
+  const start = samples[0].ts;
+  const end = samples.at(-1).ts;
+  series.forEach((points, index) => {
+    const color = colors.getPropertyValue(index === 0 ? '--accent' : '--purple');
+    ctx.strokeStyle = color;
+    ctx.fillStyle = color;
+    ctx.lineWidth = 1.7;
+    let previous;
+    points.forEach((value, i) => {
+      if (!Number.isFinite(value)) {
+        previous = undefined;
+        return;
+      }
+      const x = left + (right - left) * (samples[i].ts - start) / Math.max(1, end - start);
+      const y = bottom - value * (bottom - top) / max;
+      ctx.beginPath();
+      if (previous) {
+        ctx.moveTo(...previous);
+        ctx.lineTo(x, y);
+        ctx.stroke();
+      } else {
+        ctx.arc(x, y, 2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      previous = [x, y];
+    });
+  });
+  ctx.fillStyle = colors.getPropertyValue('--muted');
+  const date = timestamp => new Date(timestamp * 1000).toLocaleString(undefined, {
+    month:'short', day:'numeric', hour:'numeric', minute:'2-digit'
+  });
+  ctx.fillText(date(start), left, height - 4);
+  if (start !== end && width > 225) {
+    ctx.textAlign = 'right';
+    ctx.fillText(date(end), right, height - 4);
+  }
+}
+
+function drawCharts() {
+  const model = models.find(entry => entry.id === selected);
+  model?.charts.forEach(([, , series], index) => {
+    const canvas = $('modelChart' + index);
+    if (canvas) chart(canvas, series.map(([, key]) => snapshot => modelData(model, snapshot)[key]));
+  });
+  if ($('infrastructure').open) chart($('gpuplot'), [snapshot => snapshot.gpu?.devices?.[0]?.util_pct]);
+}
+
+function renderNotice() {
+  const messages = [];
+  if (latest.demo) messages.push('Demo mode · simulated metrics');
+  if (latest.ts && Date.now() / 1000 - latest.ts > 30) messages.push('Collector data is stale.');
+  if (connectionError) messages.push(connectionError);
+  $('notice').hidden = messages.length === 0;
+  const message = messages.join(' ');
+  if ($('notice').textContent !== message) $('notice').textContent = message;
+}
+
+async function readJson(url) {
+  const response = await fetch(url, {signal: AbortSignal.timeout(8000)});
+  if (!response.ok) throw new Error('HTTP ' + response.status);
+  return response.json();
+}
+
+async function refresh() {
+  if (busy) return;
+  busy = true;
+  const version = historyVersion;
+  const range = $('range').value;
+  try {
+    const [current, history] = await Promise.allSettled([
+      readJson('/api/latest'),
+      readJson('/api/history?hours=' + range)
+    ]);
+    if (current.status === 'fulfilled') latest = current.value;
+    if (history.status === 'fulfilled' && version === historyVersion) samples = history.value;
+    connectionError = current.status === 'rejected' ? 'Live metrics unavailable.'
+      : history.status === 'rejected' && version === historyVersion ? 'History unavailable.' : '';
+    renderOverview();
+    renderNotice();
+    renderModels();
+  } finally {
+    busy = false;
+    if (version !== historyVersion) refresh();
+  }
+}
+
+function applyTheme(dark) {
+  document.body.classList.toggle('dark', dark);
+  $('theme').setAttribute('aria-pressed', String(dark));
+  drawCharts();
+}
+$('theme').onclick = () => {
+  const dark = !document.body.classList.contains('dark');
+  applyTheme(dark);
+  try { localStorage.setItem('monitor-dark', String(dark)); } catch {}
+};
+try { applyTheme(localStorage.getItem('monitor-dark') === 'true'); } catch {}
+$('range').onchange = () => {
+  historyVersion++;
+  samples = [];
+  $('export').href = '/api/export?hours=' + $('range').value;
+  drawCharts();
+  refresh();
+};
+$('search').oninput = renderModels;
+$('statusFilter').onchange = renderModels;
+$('infrastructure').ontoggle = drawCharts;
+function openInfrastructure() {
+  if (location.hash === '#infrastructure') $('infrastructure').open = true;
+}
+window.addEventListener('hashchange', openInfrastructure);
+document.querySelector('nav a[href="#infrastructure"]').onclick = () => { $('infrastructure').open = true; };
+openInfrastructure();
+new ResizeObserver(drawCharts).observe($('models'));
+renderOverview();
+renderModels();
+refresh();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>
