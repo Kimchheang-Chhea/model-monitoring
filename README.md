@@ -19,3 +19,18 @@ To display another model, add its collector snapshot key to the `models` array i
 
 ## Metrics notes
 LLM averages and histogram percentiles are cumulative, not rolling. Decode speed is reciprocal mean inter-token latency, not aggregate throughput. Interval rates are derived from consecutive counter snapshots, suppressed on detected counter decreases or LLM process restart. MT restart detection is limited to counter decreases. Missing values remain missing. Invalid negative queue timing is flagged; queue, prefill and inference timing averages are excluded. MT latency, language directions, chatbot application-level success rate and gateway usage require extra instrumentation. Chatbot /health may need adjustment. The system reports CPU load rather than CPU utilization. GPU chart uses first GPU. Docker resource collection is read-only but Docker group membership itself is privileged; this installer does not grant it.
+
+## Fleet hub (multi-server GPU dashboard)
+`hub.py` is a central service for many GPU servers. A small agent on each server pushes a JSON snapshot to the hub over HTTPS (`POST /api/ingest`, per-host bearer token). The hub keeps the latest state in memory, stores downsampled GPU history in SQLite, and serves a dark, sortable fleet dashboard (`hub.html`): GPU usage, processes, image info, search, and a per-host history dialog with CSV export. Standard library only, Python 3.8+. The existing single-server dashboard (`app.py`, `index.html`) is unchanged.
+
+Try it with simulated data (no tokens needed): `python3 hub.py --demo --port 8095`, then open http://127.0.0.1:8095.
+
+Run it for real:
+1. Copy `hub.config.example.json` to your config path and `tokens.example.txt` to the path set in `tokens_file`; put one random token per server in it (`openssl rand -hex 32`). The file is re-read automatically when it changes.
+2. `python3 hub.py --config /path/to/config.json`
+3. Put a reverse proxy with TLS and a login in front of it. The hub listens on 127.0.0.1 only and has no dashboard login of its own; only `/api/ingest` is token-protected. Do not expose it directly.
+4. Check it: `curl -s http://127.0.0.1:8090/api/health`, and send `sample-payload.json` with `curl -X POST -H "Authorization: Bearer TOKEN" -H "Content-Type: application/json" --data @sample-payload.json http://127.0.0.1:8090/api/ingest` (the hostname in the payload must match its line in the tokens file).
+
+Endpoints: `POST /api/ingest`, `GET /api/latest`, `GET /api/history?host=&hours=`, `GET /api/export?host=&hours=`, `GET /api/health`. A host with no report for `offline_after_seconds` (default 30) is shown offline. History is written once per `history_interval_seconds` (default 60) and pruned after `retention_days` (default 90). Run the tests with `python3 -m unittest test_hub`.
+
+The agent that sends snapshots is not part of this repo yet; until it exists, only demo mode and hand-sent payloads produce data.

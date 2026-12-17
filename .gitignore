@@ -1,0 +1,6 @@
+data/
+.env
+tokens.txt
+hub.config.json
+__pycache__/
+*.pyc
