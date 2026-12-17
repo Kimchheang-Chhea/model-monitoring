@@ -48,10 +48,6 @@ a.host:hover{text-decoration:underline}
 .tb:disabled{opacity:.4;cursor:default}
 th.ns{cursor:default}
 th.ns:hover{color:var(--muted)}
-td.num{color:var(--muted)}
-tr.grp td{background:var(--head);font-weight:600}
-.gi{color:var(--muted);font-weight:400;margin-left:10px;font-size:12px}
-tr.grp .badge{margin-left:8px}
 dialog{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:0;width:min(900px,95vw)}
 dialog::backdrop{background:rgba(0,0,0,.6)}
 .dh{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--line)}
@@ -84,7 +80,6 @@ canvas{width:100%;height:170px;display:block}
 <header>
   <h1>GPU Monitoring</h1>
   <input id="q" type="search" placeholder="Filter by host, GPU, user, command..." aria-label="Filter rows" autocomplete="off">
-  <label class="tool"><input type="checkbox" id="grp"> Group by host</label>
   <span id="status">Loading...</span>
 </header>
 <main>
@@ -131,9 +126,7 @@ const store = {
 };
 const state = {
   q: "", hosts: [], ok: false,
-  group: store.get("group", true) !== false,
 };
-function saveUi() { store.set("group", state.group); }
 
 const fmt = {
   mib: v => v == null ? "-" : Math.round(v).toLocaleString() + " MiB",
@@ -146,9 +139,8 @@ const fmt = {
 
 const TABLES = {
   gpu: {
-    el: "gpuTable", sort: {k: "hostname", dir: 1}, empty: "No GPU data yet. Waiting for agents to report.", group: true,
+    el: "gpuTable", sort: {k: "hostname", dir: 1}, empty: "No GPU data yet. Waiting for agents to report.",
     cols: [
-      {k: "_n", l: "#", t: "n", num: true, nosort: true},
       {k: "hostname", l: "Hostname", t: "s", host: true},
       {k: "index", l: "Index", t: "n"},
       {k: "name", l: "GPU", t: "s"},
@@ -164,7 +156,7 @@ const TABLES = {
     ],
   },
   proc: {
-    el: "procTable", sort: {k: "used_gpu_memory_mib", dir: -1}, empty: "No GPU processes running.", group: true,
+    el: "procTable", sort: {k: "used_gpu_memory_mib", dir: -1}, empty: "No GPU processes running.",
     cols: [
       {k: "hostname", l: "Hostname", t: "s", host: true},
       {k: "gpu_index", l: "GPU", t: "n"},
@@ -213,7 +205,7 @@ function buildRows() {
 }
 
 function rowText(row, cols) {
-  return (cols.filter(c => !c.num).map(c => row[c.k]).join(" ") + " " + (row.online ? "online" : "offline")).toLowerCase();
+  return (cols.map(c => row[c.k]).join(" ") + " " + (row.online ? "online" : "offline")).toLowerCase();
 }
 
 /* A host name opens its history window; reachable by keyboard (Tab, then Enter or Space). */
@@ -222,36 +214,6 @@ function linkHistory(a, host) {
   a.setAttribute("role", "button");
   a.onclick = () => openHistory(host);
   a.onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openHistory(host); } };
-}
-
-function groupRow(T, name, host, list) {
-  const tr = document.createElement("tr");
-  tr.className = "grp" + (list[0].online ? "" : " off");
-  tr.dataset.host = host;
-  const td = document.createElement("td");
-  td.colSpan = T.cols.length;
-  const a = document.createElement("a");
-  a.className = "host";
-  a.textContent = host;
-  a.title = "Show history for " + host;
-  linkHistory(a, host);
-  const info = document.createElement("span");
-  info.className = "gi";
-  if (name === "gpu") {
-    const busy = list.filter(r => (r.util_gpu_pct || 0) >= 10).length;
-    info.textContent = list.length + (list.length === 1 ? " GPU" : " GPUs") + ", " + busy + " busy";
-  } else {
-    info.textContent = list.length + (list.length === 1 ? " process" : " processes");
-  }
-  td.append(a, info);
-  if (!list[0].online) {
-    const b = document.createElement("span");
-    b.className = "badge off";
-    b.textContent = "offline";
-    td.appendChild(b);
-  }
-  tr.appendChild(td);
-  return tr;
 }
 
 function renderTable(name, rows) {
@@ -267,19 +229,6 @@ function renderTable(name, rows) {
   }
   if (name === "proc") $("procNote").textContent = note;
 
-  const grouped = !!T.group && state.group;
-  let groups = null;
-  if (grouped) {
-    const byHost = new Map();
-    for (const r of rows) {
-      if (!byHost.has(r.hostname)) byHost.set(r.hostname, []);
-      byHost.get(r.hostname).push(r);
-    }
-    const hdir = s.k === "hostname" ? s.dir : 1;
-    groups = [...byHost.entries()].sort((a, b) => hdir * cmp(a[0], b[0], "s"));
-    rows = groups.flatMap(g => g[1]);
-  }
-  rows.forEach((r, i) => { r._n = i + 1; });
 
   const thead = document.createElement("thead"), hr = document.createElement("tr");
   for (const c of T.cols) {
@@ -307,14 +256,11 @@ function renderTable(name, rows) {
       const td = document.createElement("td");
       const v = r[c.k];
       const cls = [c.t === "n" ? "n" : ""];
-      if (c.num) cls.push("num");
       if (c.hot && v != null && v >= c.hot) cls.push("hot");
       if (c.warm && v != null && v >= c.warm) cls.push("warm");
       if (c.cmd) cls.push("cmd");
       td.className = cls.join(" ").trim();
-      if (c.num) {
-        td.textContent = v;
-      } else if (c.host) {
+      if (c.host) {
         const a = document.createElement("a");
         a.className = "host";
         a.textContent = v;
@@ -334,14 +280,7 @@ function renderTable(name, rows) {
     }
     return tr;
   };
-  if (grouped) {
-    for (const [host, list] of groups) {
-      frag.appendChild(groupRow(T, name, host, list));
-      for (const r of list) frag.appendChild(rowEl(r));
-    }
-  } else {
-    for (const r of rows) frag.appendChild(rowEl(r));
-  }
+  for (const r of rows) frag.appendChild(rowEl(r));
   tbody.appendChild(frag);
   table.replaceChildren(thead, tbody);
   if (!rows.length) {
@@ -383,7 +322,6 @@ function renderSummary() {
 
 function draw() {
   const rows = buildRows();
-  $("grp").checked = state.group;
   renderSummary();
   renderTable("gpu", rows.gpu);
   renderTable("proc", rows.proc);
@@ -416,7 +354,6 @@ function schedule() {
 }
 document.addEventListener("visibilitychange", () => { schedule(); if (!document.hidden) refresh(); });
 $("q").addEventListener("input", e => { state.q = e.target.value.trim().toLowerCase(); draw(); });
-$("grp").addEventListener("change", e => { state.group = e.target.checked; saveUi(); draw(); });
 
 /* ---------- history dialog ---------- */
 const COLORS = ["#6ea8fe", "#4cc38a", "#f0b24a", "#e5707e", "#b79cff", "#4fd1d9", "#e8a0e0", "#a3d65c"];

@@ -175,7 +175,8 @@ class HistoryApiTest(Base):
 
     def test_agg_max_for_counters_and_avg_for_gauges_over_a_long_range(self):
         self.new_hub()
-        base = int(time.time() // 3600 * 3600) - 3 * 86400
+        base = int(time.time()) - 3 * 86400
+        base -= base % 500          # 100 h window => 500 s buckets; start on a boundary so the 3 points share one
         for i, (ecc, util) in enumerate([(0, 10), (5, 20), (7, 30)]):
             self.store.write_history("m1", [gpu(0, ecc_corrected=ecc, util_gpu_pct=util)], base + i * 60,
                                      {"host_xid_errors": ecc, "host_cpu_pct": util})
