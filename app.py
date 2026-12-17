@@ -121,8 +121,20 @@ def collect():
         futures={k:pool.submit(safe,f) for k,f in jobs.items()}
         return {'ts':int(time.time()),'demo':False,**{k:f.result() for k,f in futures.items()}}
 
+from contextlib import contextmanager
+
+@contextmanager
 def connect():
-    c=sqlite3.connect(DATA/'metrics.db',timeout=10); c.execute('PRAGMA journal_mode=WAL'); return c
+    c = sqlite3.connect(DATA / 'metrics.db', timeout=30)
+    try:
+        c.execute('PRAGMA busy_timeout=30000')
+        yield c
+        c.commit()
+    except Exception:
+        c.rollback()
+        raise
+    finally:
+        c.close()
 
 def init():
     DATA.mkdir(parents=True,exist_ok=True)
@@ -151,7 +163,7 @@ def loop():
                 if s['ts']-last_cleanup>3600:
                     c.execute('DELETE FROM snapshots WHERE ts<?',(s['ts']-CONFIG['retention_days']*86400,)); last_cleanup=s['ts']
             with LOCK:LATEST=s
-        except Exception as e: print('Collector:',type(e).__name__,flush=True)
+        except Exception as e: print('Collector:',type(e).__name__,str(e),flush=True)
         time.sleep(max(.2,INTERVAL-(time.monotonic()-started)))
 
 def history(hours):
