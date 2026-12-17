@@ -34,3 +34,8 @@ Run it for real:
 Endpoints: `POST /api/ingest`, `GET /api/latest`, `GET /api/history?host=&hours=`, `GET /api/export?host=&hours=`, `GET /api/health`. A host with no report for `offline_after_seconds` (default 30) is shown offline. History is written once per `history_interval_seconds` (default 60) and pruned after `retention_days` (default 90). Run the tests with `python3 -m unittest test_hub`.
 
 The agent that sends snapshots is not part of this repo yet; until it exists, only demo mode and hand-sent payloads produce data.
+
+### Agent and one-machine install
+`agent.py` runs on each GPU server. Every 10 s it reads the GPUs (`nvidia-smi`) and the processes using them (`ps`: user, %CPU, command) and pushes one snapshot to the hub with that host's token. It only makes outbound connections. `python3 agent.py --print` shows what it would send without sending anything, which is a good first check on a new server.
+
+To make one machine both the hub and an agent, run `sudo bash install-fleet.sh` from the repo folder. It creates the `gpuhub` and `gpuagent` service users, installs everything to `/opt/gpu-fleet`, generates a token for this host, writes the configs under `/etc/gpu-hub` and `/etc/gpu-agent`, starts the `gpu-hub` and `gpu-agent` services, and waits until GPU data reaches the hub. It listens on `127.0.0.1:8091` by default (the old dashboard keeps port 8090); set `HUB_PORT` and `HUB_LISTEN` to change that. It is safe to re-run, and `sudo bash install-fleet.sh --uninstall` removes the services while keeping history and tokens. Run the tests with `python3 -m unittest test_agent test_hub`.

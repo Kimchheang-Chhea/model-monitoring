@@ -101,8 +101,14 @@ class HubTest(unittest.TestCase):
         self.assertEqual(code, 400)
 
     def test_body_too_large(self):
-        code, _ = self.call("/api/ingest", raw=b"x" * (hub.MAX_BODY + 1))
+        # The hub answers 413 and closes without reading the body, so a client still
+        # sending may see a broken pipe or reset instead of the 413. Both mean "rejected".
+        try:
+            code, _ = self.call("/api/ingest", raw=b"x" * (hub.MAX_BODY + 1))
+        except (OSError, urllib.error.URLError):
+            return
         self.assertEqual(code, 413)
+        self.assertEqual(self.call("/api/health")[0], 200)
 
     def test_nan_and_strings_become_none(self):
         data = payload()
