@@ -4,5 +4,8 @@
   "hostname": "",
   "interval_seconds": 10,
   "timeout_seconds": 5,
-  "ca_file": ""
+  "ca_file": "",
+  "extended_metrics": true,
+  "disk_path": "/",
+  "vllm_metrics_url": ""
 }

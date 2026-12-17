@@ -57,13 +57,28 @@ tr.grp:focus-visible{outline:1px solid var(--accent);outline-offset:-1px}
 tr.grp .badge{margin-left:8px}
 dialog{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:0;width:min(900px,95vw)}
 dialog::backdrop{background:rgba(0,0,0,.6)}
-.dh{display:flex;gap:12px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--line)}
+.dh{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--line)}
 .dh b{font-size:15px;margin-right:auto}
 .dh select,.dh button{background:var(--head);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:5px 10px;font:inherit;cursor:pointer}
 .dh a{color:var(--accent);font-size:12px}
 #hCharts{padding:8px 16px 16px;max-height:75vh;overflow:auto}
 .ct{margin:12px 0 4px;font-weight:600}
 canvas{width:100%;height:170px;display:block}
+.dh .tb2{background:var(--head);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:5px 10px;font:inherit;cursor:pointer}
+.dh .tb2[aria-expanded="true"]{border-color:var(--accent);color:var(--accent)}
+#hPanel{padding:10px 16px;border-bottom:1px solid var(--line);max-height:42vh;overflow:auto;background:#12161c}
+#hPanel[hidden]{display:none}
+.pbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:8px}
+.pbar button{background:var(--head);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:3px 10px;font:inherit;font-size:12px;cursor:pointer}
+.pbar button:hover{border-color:var(--accent)}
+#hStatus{color:var(--muted);font-size:12px;margin-left:auto}
+#hPanel details{margin:6px 0;border-top:1px solid var(--line);padding-top:6px}
+#hPanel summary{cursor:pointer;font-weight:600;font-size:13px}
+#hPanel summary span{color:var(--muted);font-weight:400;margin-left:6px}
+.pgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:2px 14px;margin:6px 0 4px}
+.pgrid label{display:flex;gap:6px;align-items:center;font-size:12.5px;cursor:pointer;padding:2px 0}
+.pgrid em{color:var(--muted);font-style:normal;font-size:11px}
+.nodata{color:var(--muted);font-size:12px;padding:6px 0 10px}
 .legend{display:flex;flex-wrap:wrap;gap:4px 12px;color:var(--muted);font-size:12px;margin-top:4px}
 .legend i{display:inline-block;width:10px;height:3px;margin-right:5px;vertical-align:3px}
 </style>
@@ -94,8 +109,19 @@ canvas{width:100%;height:170px;display:block}
       <option value="1">Last hour</option><option value="6" selected>Last 6 hours</option>
       <option value="24">Last 24 hours</option><option value="168">Last 7 days</option>
     </select>
-    <a id="hCsv" href="#">CSV</a>
+    <button id="hMetrics" class="tb2" type="button" aria-expanded="false" aria-controls="hPanel">Metrics</button>
+    <a id="hCsv" href="#">CSV (GPU)</a>
+    <a id="hCsvHost" href="#">CSV (host)</a>
     <button id="hClose" type="button">Close</button>
+  </div>
+  <div id="hPanel" hidden>
+    <div class="pbar">
+      <button type="button" id="pDefault">Defaults</button>
+      <button type="button" id="pAll">Select all</button>
+      <button type="button" id="pNone">Select none</button>
+      <span id="hStatus" role="status" aria-live="polite"></span>
+    </div>
+    <div id="pGroups"></div>
   </div>
   <div id="hCharts"></div>
 </dialog>
@@ -416,20 +442,34 @@ $("expandAll").addEventListener("click", () => { state.collapsed.clear(); saveUi
 /* ---------- history dialog ---------- */
 const COLORS = ["#6ea8fe", "#4cc38a", "#f0b24a", "#e5707e", "#b79cff", "#4fd1d9", "#e8a0e0", "#a3d65c"];
 let histHost = null;
+const hs = {info: null, byId: new Map(), sel: new Set(), user: null, persisted: false, data: null, timer: null, token: 0};
 
-function drawChart(canvas, series, ymax, unit, t0, t1) {
+function fmtNum(v) {
+  const a = Math.abs(v);
+  if (a >= 10000) return Math.round(v / 1000) + "k";
+  if (a >= 1000) return (v / 1000).toFixed(1).replace(/\.0$/, "") + "k";
+  if (a >= 10) return String(Math.round(v));
+  return String(+v.toFixed(2));
+}
+function niceMax(v) {
+  if (!(v > 0)) return 1;
+  const e = Math.pow(10, Math.floor(Math.log10(v))), f = v / e;
+  return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * e;
+}
+
+function drawChart(canvas, series, ymax, suffix, t0, t1) {
   const dpr = window.devicePixelRatio || 1;
   const w = canvas.clientWidth, h = canvas.clientHeight;
   canvas.width = w * dpr; canvas.height = h * dpr;
   const c = canvas.getContext("2d");
   c.scale(dpr, dpr);
-  const L = 42, R = 8, T = 8, B = 20, pw = w - L - R, ph = h - T - B;
+  const L = 46, R = 8, T = 8, B = 20, pw = w - L - R, ph = h - T - B;
   c.font = "11px system-ui, sans-serif";
   c.strokeStyle = "#262b33"; c.fillStyle = "#8b94a1"; c.lineWidth = 1;
   for (let i = 0; i <= 4; i++) {
     const y = T + ph - ph * i / 4;
     c.beginPath(); c.moveTo(L, y); c.lineTo(w - R, y); c.stroke();
-    c.textAlign = "right"; c.fillText(Math.round(ymax * i / 4) + unit, L - 5, y + 4);
+    c.textAlign = "right"; c.fillText(fmtNum(ymax * i / 4) + suffix, L - 5, y + 4);
   }
   const fmtT = ts => new Date(ts * 1000).toLocaleString([], {month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"});
   c.textAlign = "left"; c.fillText(fmtT(t0), L, h - 4);
@@ -447,21 +487,127 @@ function drawChart(canvas, series, ymax, unit, t0, t1) {
   });
 }
 
-async function loadHistory() {
-  const box = $("hCharts"), hours = $("hRange").value;
-  $("hCsv").href = "api/export?host=" + encodeURIComponent(histHost) + "&hours=" + hours;
-  box.replaceChildren();
-  let data;
+function setStatus(text) { $("hStatus").textContent = text; }
+
+async function loadMetricInfo() {
+  if (hs.info) return true;
   try {
-    const res = await fetch("api/history?host=" + encodeURIComponent(histHost) + "&hours=" + hours, {cache: "no-store"});
+    const res = await fetch("api/metrics", {cache: "no-store"});
     if (!res.ok) throw new Error("HTTP " + res.status);
-    data = await res.json();
+    hs.info = await res.json();
+    hs.byId = new Map(hs.info.metrics.map(m => [m.id, m]));
+    buildPanel();
+    return true;
   } catch (err) {
-    box.textContent = "Could not load history: " + err.message;
+    $("hCharts").textContent = "Could not load the metric list: " + err.message;
+    return false;
+  }
+}
+
+/* The chosen metrics are saved on the hub under the login name the proxy reports. Without a login (for example
+   through an SSH tunnel) they are kept in this browser only. */
+async function loadPrefs() {
+  let saved = null;
+  hs.user = null; hs.persisted = false;
+  try {
+    const res = await fetch("api/prefs", {cache: "no-store"});
+    if (res.ok) {
+      const j = await res.json();
+      hs.user = j.user; hs.persisted = !!j.persisted;
+      if (j.prefs && Array.isArray(j.prefs.history_metrics)) saved = j.prefs.history_metrics;
+    }
+  } catch (err) { /* keep defaults */ }
+  if (saved === null && !hs.persisted) {
+    const local = store.get("histMetrics", null);
+    if (Array.isArray(local)) saved = local;
+  }
+  if (saved === null) saved = hs.info.default;
+  hs.sel = new Set(saved.filter(id => hs.byId.has(id)));
+  setStatus(hs.persisted ? "Your choices are saved to your account (" + hs.user + ")" : "Not signed in: choices are saved in this browser only");
+}
+
+async function doSave() {
+  clearTimeout(hs.timer); hs.timer = null;
+  const list = hs.info.metrics.map(m => m.id).filter(id => hs.sel.has(id));
+  if (!hs.persisted) {
+    store.set("histMetrics", list);
+    setStatus("Saved in this browser (not signed in)");
     return;
   }
-  if (!data.points.length) {
+  try {
+    const res = await fetch("api/prefs", {method: "PUT", headers: {"Content-Type": "application/json", "X-Requested-With": "gpu-dashboard"},
+                                          body: JSON.stringify({history_metrics: list})});
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    setStatus("Saved to your account (" + hs.user + ")");
+  } catch (err) {
+    setStatus("Could not save to your account (" + err.message + "). Your choices apply until you close this window.");
+  }
+}
+function scheduleSave() { setStatus("Saving..."); clearTimeout(hs.timer); hs.timer = setTimeout(doSave, 400); }
+
+function buildPanel() {
+  const box = $("pGroups");
+  box.replaceChildren();
+  const groups = new Map();
+  for (const m of hs.info.metrics) {
+    if (!groups.has(m.group)) groups.set(m.group, []);
+    groups.get(m.group).push(m);
+  }
+  for (const [name, list] of groups) {
+    const d = document.createElement("details");
+    d.open = true; d.dataset.group = name;
+    const sm = document.createElement("summary");
+    sm.append(name, Object.assign(document.createElement("span"), {className: "cnt"}));
+    const grid = document.createElement("div"); grid.className = "pgrid";
+    for (const m of list) {
+      const lab = document.createElement("label");
+      const cb = document.createElement("input"); cb.type = "checkbox"; cb.dataset.id = m.id;
+      const unit = m.unit ? " (" + m.unit + ")" : "";
+      lab.append(cb, m.label + unit);
+      if (m.scope === "host") lab.append(Object.assign(document.createElement("em"), {textContent: " host"}));
+      grid.appendChild(lab);
+    }
+    d.append(sm, grid);
+    box.appendChild(d);
+  }
+}
+
+function syncPanel() {
+  for (const cb of $("pGroups").querySelectorAll("input[type=checkbox]")) cb.checked = hs.sel.has(cb.dataset.id);
+  for (const d of $("pGroups").querySelectorAll("details")) {
+    const boxes = d.querySelectorAll("input[type=checkbox]");
+    const n = [...boxes].filter(b => b.checked).length;
+    d.querySelector(".cnt").textContent = n + " of " + boxes.length + " shown";
+  }
+  $("hMetrics").textContent = "Metrics (" + hs.sel.size + ")";
+}
+
+$("pGroups").addEventListener("change", e => {
+  const id = e.target.dataset && e.target.dataset.id;
+  if (!id) return;
+  if (e.target.checked) hs.sel.add(id); else hs.sel.delete(id);
+  syncPanel(); renderCharts(); scheduleSave();
+});
+function setSelection(ids) { hs.sel = new Set(ids); syncPanel(); renderCharts(); scheduleSave(); }
+$("pDefault").onclick = () => setSelection(hs.info.default);
+$("pAll").onclick = () => setSelection(hs.info.metrics.map(m => m.id));
+$("pNone").onclick = () => setSelection([]);
+$("hMetrics").onclick = () => {
+  const open = $("hPanel").hidden;
+  $("hPanel").hidden = !open;
+  $("hMetrics").setAttribute("aria-expanded", String(open));
+};
+
+function renderCharts() {
+  const box = $("hCharts"), data = hs.data;
+  box.replaceChildren();
+  if (!data) return;
+  if (!data.points.length && !data.host_points.length) {
     box.textContent = "No history in this range yet. History is stored once every " + (state.interval || 60) + " seconds.";
+    return;
+  }
+  if (!hs.sel.size) {
+    box.textContent = "No metrics selected. Open Metrics and tick the ones you want to see.";
     return;
   }
   const byGpu = new Map();
@@ -470,37 +616,76 @@ async function loadHistory() {
     byGpu.get(p.gpu_index).push(p);
   }
   const idx = [...byGpu.keys()].sort((a, b) => a - b);
-  const t0 = data.points[0].ts, t1 = Math.max(data.points[data.points.length - 1].ts, t0 + 60);
-  const defs = [
-    ["GPU utilization", "%", 100, p => p.util_gpu_pct],
-    ["GPU memory used", "%", 100, p => p.memory_total_mib ? 100 * p.memory_used_mib / p.memory_total_mib : null],
-    ["Temperature", " \u00b0C", 100, p => p.temp_c],
-  ];
-  for (const [title, unit, ymax, get] of defs) {
-    const ct = document.createElement("div"); ct.className = "ct"; ct.textContent = title;
+  const stamps = data.points.map(p => p.ts).concat(data.host_points.map(p => p.ts));
+  const t0 = Math.min(...stamps), t1 = Math.max(Math.max(...stamps), t0 + 60);
+  for (const m of hs.info.metrics) {
+    if (!hs.sel.has(m.id)) continue;
+    const series = m.scope === "gpu"
+      ? idx.map(i => ({pts: byGpu.get(i).map(p => [p.ts, p[m.id]])}))
+      : [{pts: data.host_points.map(p => [p.ts, p[m.id]])}];
+    const values = series.flatMap(s => s.pts.map(pt => pt[1])).filter(v => v != null);
+    const ct = document.createElement("div"); ct.className = "ct";
+    ct.textContent = m.label + (m.unit ? " (" + m.unit + ")" : "") + (m.scope === "host" ? " \u00b7 host" : "");
+    box.appendChild(ct);
+    if (!values.length) {
+      const nd = document.createElement("div"); nd.className = "nodata";
+      nd.textContent = "No data in this range. This server does not report it, or it was not reporting yet.";
+      box.appendChild(nd);
+      continue;
+    }
     const cv = document.createElement("canvas");
-    const lg = document.createElement("div"); lg.className = "legend";
-    box.append(ct, cv, lg);
-    const series = idx.map(i => ({pts: byGpu.get(i).map(p => [p.ts, get(p)])}));
-    idx.forEach((i, n) => {
-      const s = document.createElement("span"), k = document.createElement("i");
-      k.style.background = COLORS[n % COLORS.length];
-      s.append(k, "GPU " + i);
-      lg.appendChild(s);
-    });
-    drawChart(cv, series, ymax, unit.trim() === "%" ? "%" : "\u00b0", t0, t1);
+    box.appendChild(cv);
+    if (m.scope === "gpu") {
+      const lg = document.createElement("div"); lg.className = "legend";
+      idx.forEach((i, n) => {
+        const sp = document.createElement("span"), k = document.createElement("i");
+        k.style.background = COLORS[n % COLORS.length];
+        sp.append(k, "GPU " + i);
+        lg.appendChild(sp);
+      });
+      box.appendChild(lg);
+    }
+    const ymax = m.ymax || niceMax(Math.max(...values));
+    drawChart(cv, series, ymax, m.unit === "%" || m.unit === "\u00b0C" ? m.unit : "", t0, t1);
   }
 }
 
-function openHistory(host) {
+async function loadHistory() {
+  const box = $("hCharts"), hours = $("hRange").value, mine = ++hs.token;
+  const h = encodeURIComponent(histHost);
+  $("hCsv").href = "api/export?host=" + h + "&hours=" + hours;
+  $("hCsvHost").href = "api/export?host=" + h + "&hours=" + hours + "&scope=host";
+  box.replaceChildren();
+  hs.data = null;
+  let data;
+  try {
+    const res = await fetch("api/history?host=" + h + "&hours=" + hours, {cache: "no-store"});
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    data = await res.json();
+  } catch (err) {
+    if (mine === hs.token) box.textContent = "Could not load history: " + err.message;
+    return;
+  }
+  if (mine !== hs.token) return;          // a newer request (another range or host) owns the window now
+  hs.data = data;
+  renderCharts();
+}
+
+async function openHistory(host) {
   histHost = host;
   $("hTitle").textContent = host + " history";
   $("hist").showModal();
+  $("hCharts").textContent = "Loading...";
+  if (!await loadMetricInfo()) return;
+  await loadPrefs();
+  syncPanel();
   loadHistory();
 }
 $("hRange").onchange = loadHistory;
-$("hClose").onclick = () => $("hist").close();
-$("hist").addEventListener("click", e => { if (e.target === $("hist")) $("hist").close(); });
+function closeHistory() { if (hs.timer) doSave(); $("hist").close(); }
+$("hClose").onclick = closeHistory;
+$("hist").addEventListener("click", e => { if (e.target === $("hist")) closeHistory(); });
+$("hist").addEventListener("cancel", () => { if (hs.timer) doSave(); });
 
 refresh();
 schedule();

@@ -16,6 +16,7 @@ import argparse
 import csv
 import hmac
 import io
+import ipaddress
 import json
 import math
 import os
@@ -32,13 +33,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 HERE = Path(__file__).resolve().parent
 HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 MAX_BODY = 2 * 1024 * 1024
 MAX_GPUS = 64
 MAX_PROCS = 2000
 SCHEMA_VERSION = 1
+USER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]{0,63}$")
+USER_HEADER = "X-Gpu-User"          # set by the reverse proxy from the authenticated login name
+MAX_PREFS_BODY = 8 * 1024
+MAX_PREF_USERS = 5000
 
 DEFAULTS = {
     "listen": "127.0.0.1",
@@ -53,6 +58,84 @@ DEFAULTS = {
 
 def log(message):
     print(message, file=sys.stderr, flush=True)
+
+
+# --------------------------------------------------------------------------- metric registry
+# One list drives the database columns, the history API, the CSV export and the checkbox panel in the UI.
+# id      key in snapshots and in the history API
+# col     database column (None = derived, not stored)
+# agg     how samples are combined when a chart covers a long range
+# ymax    fixed top of the chart axis (None = fit to the data)
+# default shown when a user has not chosen metrics yet
+
+def _metric(mid, label, unit, group, scope, col="same", agg="avg", ymax=None, default=False, hidden=False):
+    return {"id": mid, "label": label, "unit": unit, "group": group, "scope": scope,
+            "col": mid if col == "same" else col, "agg": agg, "ymax": ymax, "default": default, "hidden": hidden}
+
+
+G, H = "gpu", "host"
+METRICS = [
+    _metric("util_gpu_pct", "GPU utilization", "%", "GPU utilization", G, "util_gpu", ymax=100, default=True),
+    _metric("util_mem_pct", "Memory controller utilization", "%", "GPU utilization", G, "util_mem", ymax=100),
+    _metric("util_enc_pct", "Video encoder utilization", "%", "GPU utilization", G, ymax=100),
+    _metric("util_dec_pct", "Video decoder utilization", "%", "GPU utilization", G, ymax=100),
+    _metric("memory_used_pct", "GPU memory used", "%", "GPU memory", G, None, ymax=100, default=True),
+    _metric("memory_used_mib", "GPU memory used", "MiB", "GPU memory", G, "mem_used"),
+    _metric("memory_total_mib", "GPU memory total", "MiB", "GPU memory", G, "mem_total", agg="max", hidden=True),
+    _metric("temp_c", "Temperature", "\u00b0C", "Temperature, power, clocks", G, "temp", default=True),
+    _metric("temp_mem_c", "Memory temperature", "\u00b0C", "Temperature, power, clocks", G),
+    _metric("power_w", "Power draw", "W", "Temperature, power, clocks", G, "power"),
+    _metric("power_limit_w", "Power limit", "W", "Temperature, power, clocks", G),
+    _metric("fan_pct", "Fan speed", "%", "Temperature, power, clocks", G, ymax=100),
+    _metric("clock_sm_mhz", "Shader clock", "MHz", "Temperature, power, clocks", G),
+    _metric("clock_mem_mhz", "Memory clock", "MHz", "Temperature, power, clocks", G),
+    _metric("pstate", "Performance state (0 = fastest)", "P", "Temperature, power, clocks", G, ymax=12),
+    _metric("throttle_hw_slowdown", "Throttle: hardware slowdown", "0/1", "Throttling (share of time active)", G, ymax=1),
+    _metric("throttle_sw_thermal", "Throttle: software thermal", "0/1", "Throttling (share of time active)", G, ymax=1),
+    _metric("throttle_sw_power_cap", "Throttle: software power cap", "0/1", "Throttling (share of time active)", G, ymax=1),
+    _metric("throttle_hw_thermal", "Throttle: hardware thermal", "0/1", "Throttling (share of time active)", G, ymax=1),
+    _metric("throttle_hw_power_brake", "Throttle: hardware power brake", "0/1", "Throttling (share of time active)", G, ymax=1),
+    _metric("throttle_idle", "GPU idle", "0/1", "Throttling (share of time active)", G, ymax=1),
+    _metric("ecc_corrected", "ECC errors, corrected", "count", "Errors and link", G, agg="max"),
+    _metric("ecc_uncorrected", "ECC errors, uncorrected", "count", "Errors and link", G, agg="max"),
+    _metric("retired_pending", "Retired pages pending (1 = yes)", "0/1", "Errors and link", G, agg="max", ymax=1),
+    _metric("pcie_gen", "PCIe generation", "gen", "Errors and link", G),
+    _metric("pcie_width", "PCIe link width", "lanes", "Errors and link", G),
+    _metric("host_cpu_pct", "CPU utilization", "%", "Host CPU and memory", H, ymax=100),
+    _metric("host_load1", "Load average, 1 min", "", "Host CPU and memory", H),
+    _metric("host_load5", "Load average, 5 min", "", "Host CPU and memory", H),
+    _metric("host_load15", "Load average, 15 min", "", "Host CPU and memory", H),
+    _metric("host_ram_used_pct", "RAM used", "%", "Host CPU and memory", H, ymax=100),
+    _metric("host_ram_used_mib", "RAM used", "MiB", "Host CPU and memory", H),
+    _metric("host_swap_used_mib", "Swap used", "MiB", "Host CPU and memory", H),
+    _metric("host_disk_used_pct", "Disk used (root filesystem)", "%", "Host disk, network, system", H, ymax=100),
+    _metric("host_disk_read_mbs", "Disk read", "MiB/s", "Host disk, network, system", H),
+    _metric("host_disk_write_mbs", "Disk write", "MiB/s", "Host disk, network, system", H),
+    _metric("host_net_rx_mbs", "Network in", "MiB/s", "Host disk, network, system", H),
+    _metric("host_net_tx_mbs", "Network out", "MiB/s", "Host disk, network, system", H),
+    _metric("host_xid_errors", "NVIDIA Xid errors since boot", "count", "Host disk, network, system", H, agg="max"),
+    _metric("host_uptime_h", "Uptime", "h", "Host disk, network, system", H),
+    _metric("vllm_running", "vLLM requests running", "", "vLLM", H),
+    _metric("vllm_waiting", "vLLM requests waiting", "", "vLLM", H),
+    _metric("vllm_kv_cache_pct", "vLLM KV-cache used", "%", "vLLM", H, ymax=100),
+    _metric("vllm_prompt_tps", "vLLM prompt tokens", "tok/s", "vLLM", H),
+    _metric("vllm_gen_tps", "vLLM generated tokens", "tok/s", "vLLM", H),
+    _metric("vllm_req_per_s", "vLLM requests finished", "req/s", "vLLM", H),
+    _metric("vllm_ttft_avg_s", "vLLM time to first token (average)", "s", "vLLM", H),
+    _metric("vllm_e2e_avg_s", "vLLM request latency (average)", "s", "vLLM", H),
+]
+METRIC_BY_ID = {m["id"]: m for m in METRICS}
+GPU_BASIC_IDS = {"util_gpu_pct", "util_mem_pct", "memory_used_mib", "memory_total_mib", "temp_c", "power_w"}
+GPU_STORED = [m for m in METRICS if m["scope"] == "gpu" and m["col"]]
+GPU_EXTRA = [m for m in GPU_STORED if m["id"] not in GPU_BASIC_IDS]
+HOST_STORED = [m for m in METRICS if m["scope"] == "host"]
+CHOOSABLE = {m["id"] for m in METRICS if not m["hidden"]}
+DEFAULT_SELECTION = [m["id"] for m in METRICS if m["default"]]
+
+
+def public_metrics():
+    return [{k: m[k] for k in ("id", "label", "unit", "group", "scope", "ymax", "default")}
+            for m in METRICS if not m["hidden"]]
 
 
 # --------------------------------------------------------------------------- config
@@ -198,6 +281,10 @@ def clean_snapshot(data):
             "temp_c": num(item.get("temp_c")),
             "power_w": num(item.get("power_w")),
         }
+        for metric in GPU_EXTRA:               # optional fields: kept only when the agent sent a number
+            value = num(item.get(metric["id"]))
+            if value is not None:
+                gpu[metric["id"]] = value
         gpus.append(gpu)
         if gpu["uuid"]:
             uuid_to_index[gpu["uuid"]] = gpu["index"]
@@ -219,6 +306,13 @@ def clean_snapshot(data):
             "command": text(item.get("command"), 1000),
         })
 
+    host_in = data.get("host_metrics") if isinstance(data.get("host_metrics"), dict) else {}
+    host_metrics = {}
+    for metric in HOST_STORED:
+        value = num(host_in.get(metric["id"]))
+        if value is not None:
+            host_metrics[metric["id"]] = value
+
     os_in = data.get("os") if isinstance(data.get("os"), dict) else {}
     return {
         "hostname": host,
@@ -226,6 +320,7 @@ def clean_snapshot(data):
         "os": {"name": text(os_in.get("name"), 120), "kernel": text(os_in.get("kernel"), 120)},
         "gpus": gpus,
         "processes": procs,
+        "host_metrics": host_metrics,
     }
 
 
@@ -255,8 +350,19 @@ class Store:
                 "CREATE TABLE IF NOT EXISTS gpu_history ("
                 "ts INTEGER NOT NULL, host TEXT NOT NULL, gpu_index INTEGER NOT NULL, "
                 "util_gpu REAL, util_mem REAL, mem_used REAL, mem_total REAL, temp REAL, power REAL)")
+            self.db.execute("CREATE TABLE IF NOT EXISTS host_history (ts INTEGER NOT NULL, host TEXT NOT NULL)")
+            # Older databases lack the newer metric columns: add them in place, keeping all existing rows.
+            for table, metrics in (("gpu_history", GPU_STORED), ("host_history", HOST_STORED)):
+                have = {row[1] for row in self.db.execute("PRAGMA table_info(%s)" % table)}
+                for metric in metrics:
+                    if metric["col"] not in have:
+                        self.db.execute("ALTER TABLE %s ADD COLUMN %s REAL" % (table, metric["col"]))
             self.db.execute("CREATE INDEX IF NOT EXISTS idx_gpu_history_host_ts ON gpu_history (host, ts)")
             self.db.execute("CREATE INDEX IF NOT EXISTS idx_gpu_history_ts ON gpu_history (ts)")
+            self.db.execute("CREATE INDEX IF NOT EXISTS idx_host_history_host_ts ON host_history (host, ts)")
+            self.db.execute("CREATE INDEX IF NOT EXISTS idx_host_history_ts ON host_history (ts)")
+            self.db.execute("CREATE TABLE IF NOT EXISTS user_prefs ("
+                            "user TEXT PRIMARY KEY, data TEXT NOT NULL, updated INTEGER NOT NULL)")
             self.db.commit()
 
     def ingest(self, snap, now=None):
@@ -269,16 +375,22 @@ class Store:
             if due:
                 self.last_hist[host] = now
         if due:
-            self.write_history(host, snap["gpus"], now)
+            self.write_history(host, snap["gpus"], now, snap.get("host_metrics"))
 
-    def write_history(self, host, gpus, ts):
-        rows = [(int(ts), host, g["index"], g["util_gpu_pct"], g["util_mem_pct"], g["memory_used_mib"],
-                 g["memory_total_mib"], g["temp_c"], g["power_w"]) for g in gpus]
-        if not rows:
-            return
+    def write_history(self, host, gpus, ts, host_metrics=None):
+        cols = ["ts", "host", "gpu_index"] + [m["col"] for m in GPU_STORED]
+        rows = [tuple([int(ts), host, g["index"]] + [g.get(m["id"]) for m in GPU_STORED]) for g in gpus]
+        host_row = None
+        if host_metrics:
+            host_row = tuple([int(ts), host] + [host_metrics.get(m["id"]) for m in HOST_STORED])
         with self.dblock:
-            self.db.executemany("INSERT INTO gpu_history VALUES (?,?,?,?,?,?,?,?,?)", rows)
-            self.db.commit()
+            if rows:
+                self.db.executemany("INSERT INTO gpu_history (%s) VALUES (%s)" % (",".join(cols), ",".join("?" * len(cols))), rows)
+            if host_row:
+                hcols = ["ts", "host"] + [m["col"] for m in HOST_STORED]
+                self.db.execute("INSERT INTO host_history (%s) VALUES (%s)" % (",".join(hcols), ",".join("?" * len(hcols))), host_row)
+            if rows or host_row:
+                self.db.commit()
 
     def latest(self):
         now = time.time()
@@ -297,6 +409,7 @@ class Store:
                 "os": snap["os"],
                 "gpus": snap["gpus"],
                 "processes": snap["processes"],
+                "host_metrics": snap.get("host_metrics") or {},
             })
         return {
             "server_time": int(now),
@@ -305,26 +418,79 @@ class Store:
             "hosts": out,
         }
 
-    def history(self, host, hours):
+    def _window(self, hours):
         now = int(time.time())
         since = int(now - hours * 3600)
         step = max(self.cfg["history_interval_seconds"], int(hours * 3600 / 720))
+        return since, step
+
+    def history(self, host, hours):
+        """GPU history as (step_seconds, [dict per time bucket and GPU]), keyed by metric id."""
+        since, step = self._window(hours)
+        selects = ["(ts / ?) * ? AS t", "gpu_index"] + ["%s(%s)" % (m["agg"].upper(), m["col"]) for m in GPU_STORED]
         with self.dblock:
             cur = self.db.execute(
-                "SELECT (ts / ?) * ? AS t, gpu_index, AVG(util_gpu), AVG(util_mem), AVG(mem_used), "
-                "MAX(mem_total), AVG(temp), AVG(power) FROM gpu_history "
-                "WHERE host = ? AND ts >= ? GROUP BY t, gpu_index ORDER BY t, gpu_index LIMIT 200000",
-                (step, step, host, since))
-            rows = cur.fetchall()
+                "SELECT %s FROM gpu_history WHERE host = ? AND ts >= ? GROUP BY t, gpu_index "
+                "ORDER BY t, gpu_index LIMIT 200000" % ", ".join(selects), (step, step, host, since))
+            raw = cur.fetchall()
+        rows = []
+        for r in raw:
+            row = {"ts": r[0], "gpu_index": r[1]}
+            for metric, value in zip(GPU_STORED, r[2:]):
+                row[metric["id"]] = value
+            used, total = row.get("memory_used_mib"), row.get("memory_total_mib")
+            row["memory_used_pct"] = 100.0 * used / total if used is not None and total else None
+            rows.append(row)
         return step, rows
+
+    def host_history(self, host, hours):
+        since, step = self._window(hours)
+        selects = ["(ts / ?) * ? AS t"] + ["%s(%s)" % (m["agg"].upper(), m["col"]) for m in HOST_STORED]
+        with self.dblock:
+            cur = self.db.execute(
+                "SELECT %s FROM host_history WHERE host = ? AND ts >= ? GROUP BY t ORDER BY t LIMIT 200000"
+                % ", ".join(selects), (step, step, host, since))
+            raw = cur.fetchall()
+        rows = []
+        for r in raw:
+            row = {"ts": r[0]}
+            for metric, value in zip(HOST_STORED, r[1:]):
+                row[metric["id"]] = value
+            rows.append(row)
+        return step, rows
+
+    # ---- per-user preferences (keyed by the login name the reverse proxy reports)
+    def get_prefs(self, user):
+        with self.dblock:
+            row = self.db.execute("SELECT data FROM user_prefs WHERE user = ?", (user,)).fetchone()
+        if not row:
+            return None
+        try:
+            data = json.loads(row[0])
+        except ValueError:
+            return None
+        return data if isinstance(data, dict) else None
+
+    def set_prefs(self, user, prefs):
+        """Returns False when the table is full of other users (a guard against a flood of new names)."""
+        with self.dblock:
+            exists = self.db.execute("SELECT 1 FROM user_prefs WHERE user = ?", (user,)).fetchone()
+            if not exists and self.db.execute("SELECT COUNT(*) FROM user_prefs").fetchone()[0] >= MAX_PREF_USERS:
+                return False
+            self.db.execute("INSERT INTO user_prefs (user, data, updated) VALUES (?,?,?) "
+                            "ON CONFLICT(user) DO UPDATE SET data = excluded.data, updated = excluded.updated",
+                            (user, json.dumps(prefs, separators=(",", ":")), int(time.time())))
+            self.db.commit()
+        return True
 
     def prune(self):
         cutoff = int(time.time() - self.cfg["retention_days"] * 86400)
         with self.dblock:
-            cur = self.db.execute("DELETE FROM gpu_history WHERE ts < ?", (cutoff,))
+            removed = self.db.execute("DELETE FROM gpu_history WHERE ts < ?", (cutoff,)).rowcount
+            removed += self.db.execute("DELETE FROM host_history WHERE ts < ?", (cutoff,)).rowcount
             self.db.commit()
-        if cur.rowcount:
-            log("retention: removed %d old history rows" % cur.rowcount)
+        if removed:
+            log("retention: removed %d old history rows" % removed)
 
     def health(self):
         now = time.time()
@@ -383,6 +549,20 @@ class Handler(BaseHTTPRequestHandler):
     def _error(self, code, message):
         self._send(code, {"ok": False, "error": message})
 
+    def _user(self):
+        """Login name from the reverse proxy, or None. Trusted only when the request comes from this machine
+        (the proxy), so a client on the network cannot claim to be someone else."""
+        name = self.headers.get(USER_HEADER, "")
+        if not name or not USER_RE.match(name):
+            return None
+        try:
+            addr = ipaddress.ip_address(self.client_address[0])
+            if addr.version == 6 and addr.ipv4_mapped:
+                addr = addr.ipv4_mapped
+        except ValueError:
+            return None
+        return name if addr.is_loopback else None
+
     def do_GET(self):
         try:
             self._get()
@@ -411,6 +591,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, store.latest())
         if url.path == "/api/health":
             return self._send(200, store.health())
+        if url.path == "/api/metrics":
+            return self._send(200, {"metrics": public_metrics(), "default": DEFAULT_SELECTION})
+        if url.path == "/api/prefs":
+            user = self._user()
+            return self._send(200, {"user": user, "persisted": user is not None,
+                                    "prefs": store.get_prefs(user) if user else None})
         if url.path in ("/api/history", "/api/export"):
             host = (query.get("host") or [""])[0]
             if not HOST_RE.match(host):
@@ -420,20 +606,28 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 return self._error(400, "hours must be a number")
             hours = min(max(hours, 0.1), store.cfg["retention_days"] * 24)
-            step, rows = store.history(host, hours)
             if url.path == "/api/history":
-                points = [{"ts": r[0], "gpu_index": r[1], "util_gpu_pct": r[2], "util_mem_pct": r[3],
-                           "memory_used_mib": r[4], "memory_total_mib": r[5], "temp_c": r[6],
-                           "power_w": r[7]} for r in rows]
-                return self._send(200, {"host": host, "hours": hours, "step_seconds": step, "points": points})
+                step, rows = store.history(host, hours)
+                _, host_rows = store.host_history(host, hours)
+                return self._send(200, {"host": host, "hours": hours, "step_seconds": step,
+                                        "points": rows, "host_points": host_rows})
             buf = io.StringIO()
             writer = csv.writer(buf)
-            writer.writerow(["time_utc", "host", "gpu_index", "util_gpu_pct", "util_mem_pct",
-                             "memory_used_mib", "memory_total_mib", "temp_c", "power_w"])
+            hostwide = (query.get("scope") or [""])[0] == "host"
+            if hostwide:
+                _, rows = store.host_history(host, hours)
+                cols = [m["id"] for m in HOST_STORED]
+                writer.writerow(["time_utc", "host"] + cols)
+                lead = lambda r: [host]
+            else:
+                _, rows = store.history(host, hours)
+                cols = [m["id"] for m in GPU_STORED]
+                writer.writerow(["time_utc", "host", "gpu_index"] + cols)
+                lead = lambda r: [host, r["gpu_index"]]
             for r in rows:
-                stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(r[0]))
-                writer.writerow([stamp, host, r[1]] + ["" if v is None else round(v, 2) for v in r[2:]])
-            name = "%s-%sh.csv" % (host, ("%g" % hours))
+                stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(r["ts"]))
+                writer.writerow([stamp] + lead(r) + ["" if r[c] is None else round(r[c], 3) for c in cols])
+            name = "%s-%s-%sh.csv" % (host, "host" if hostwide else "gpu", ("%g" % hours))
             return self._send(200, buf.getvalue().encode("utf-8"), "text/csv; charset=utf-8",
                               {"Content-Disposition": 'attachment; filename="%s"' % name})
         return self._error(404, "not found")
@@ -447,6 +641,52 @@ class Handler(BaseHTTPRequestHandler):
             log("error handling POST %s: %r" % (self.path, exc))
             self.close_connection = True
             self._error(500, "internal error")
+
+    def do_PUT(self):
+        try:
+            self._put()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as exc:
+            log("error handling PUT %s: %r" % (self.path, exc))
+            self.close_connection = True
+            self._error(500, "internal error")
+
+    def _put(self):
+        if urlparse(self.path).path != "/api/prefs":
+            self.close_connection = True
+            return self._error(404, "not found")
+        try:
+            length = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            self.close_connection = True
+            return self._error(411, "Content-Length required")
+        if length < 0 or length > MAX_PREFS_BODY:
+            self.close_connection = True
+            return self._error(413, "body too large")
+        raw = self.rfile.read(length)
+        # A page on another site can make a browser send this request with the user's saved login. A custom
+        # header plus a JSON content type cannot be set by such a page without the browser asking this server first.
+        if self.headers.get("X-Requested-With") != "gpu-dashboard" or \
+                not self.headers.get("Content-Type", "").lower().startswith("application/json"):
+            return self._error(403, "missing X-Requested-With header or JSON content type")
+        user = self._user()
+        if user is None:
+            return self._error(400, "no signed-in user: preferences are kept in this browser only")
+        try:
+            body = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return self._error(400, "body must be JSON")
+        chosen = body.get("history_metrics") if isinstance(body, dict) else None
+        if not isinstance(chosen, list) or len(chosen) > 200 or not all(isinstance(c, str) for c in chosen):
+            return self._error(400, "history_metrics must be a list of metric ids")
+        unknown = [c for c in chosen if c not in CHOOSABLE]
+        if unknown:
+            return self._error(400, "unknown metric: %s" % unknown[0][:60])
+        prefs = {"history_metrics": list(dict.fromkeys(chosen))}
+        if not self.server.store.set_prefs(user, prefs):
+            return self._error(429, "too many users with saved preferences")
+        self._send(200, {"ok": True, "user": user, "prefs": prefs})
 
     def _post(self):
         if urlparse(self.path).path != "/api/ingest":
@@ -549,19 +789,45 @@ class DemoFleet:
         gpus, procs = [], []
         for gpu in host["gpus"]:
             util, mem_util, used, temp, power = self.gpu_state(gpu, t)
+            busy = gpu["busy"]
             gpus.append({
                 "index": gpu["index"], "uuid": gpu["uuid"], "name": gpu["name"], "memory_total_mib": gpu["total"],
                 "memory_used_mib": round(used), "memory_free_mib": round(gpu["total"] - used),
                 "util_gpu_pct": round(util), "util_mem_pct": round(mem_util), "temp_c": round(temp),
-                "power_w": round(power, 1)})
+                "power_w": round(power, 1),
+                "temp_mem_c": round(temp + 8), "power_limit_w": 300, "fan_pct": round(30 + util * 0.5),
+                "clock_sm_mhz": round(1500 + util * 3 + self.rng.uniform(-20, 20)) if busy else 210,
+                "clock_mem_mhz": 7000 if busy else 405, "pstate": 0 if busy else 8,
+                "util_enc_pct": 0, "util_dec_pct": 0,
+                "throttle_sw_power_cap": 1 if busy and util > 95 else 0, "throttle_hw_slowdown": 0,
+                "throttle_sw_thermal": 0, "throttle_hw_thermal": 0, "throttle_hw_power_brake": 0,
+                "throttle_idle": 0 if busy else 1,
+                "ecc_corrected": 0, "ecc_uncorrected": 0, "retired_pending": 0, "pcie_gen": 4, "pcie_width": 16})
             if gpu["busy"]:
                 procs.append({
                     "gpu_uuid": gpu["uuid"], "pid": gpu["pid"], "process_name": "python",
                     "used_gpu_memory_mib": round(used - 300), "user": gpu["user"],
                     "cpu_pct": round(40 + util * 0.8, 1), "command": gpu["cmd"]})
+        load = sum(1 for g in host["gpus"] if g["busy"])
+        wave = math.sin(t / 900.0 + len(host["name"]))
+        metrics = {
+            "host_cpu_pct": round(min(100.0, 8 + load * 9 + 6 * wave + self.rng.uniform(0, 4)), 1),
+            "host_load1": round(load * 1.1 + 0.5 + abs(wave), 2), "host_load5": round(load * 1.0 + 0.6, 2),
+            "host_load15": round(load * 0.9 + 0.7, 2),
+            "host_ram_used_pct": round(35 + load * 4 + 3 * wave, 1), "host_ram_used_mib": round(40000 + load * 6000),
+            "host_swap_used_mib": 0, "host_disk_used_pct": 61 + (t / 86400.0) % 3,
+            "host_disk_read_mbs": round(max(0.0, 20 * wave + load * 8), 2), "host_disk_write_mbs": round(5 + load * 2.5, 2),
+            "host_net_rx_mbs": round(2 + load * 1.5 + wave, 2), "host_net_tx_mbs": round(1 + load * 0.8, 2),
+            "host_xid_errors": 0, "host_uptime_h": round(500 + (t % 100000) / 3600.0, 2)}
+        if host["name"] == "gpu19":         # one demo host also runs an LLM server
+            metrics.update({"vllm_running": round(3 + 2 * wave), "vllm_waiting": max(0, round(wave * 2)),
+                            "vllm_kv_cache_pct": round(40 + 25 * wave, 1), "vllm_prompt_tps": round(900 + 400 * wave),
+                            "vllm_gen_tps": round(300 + 120 * wave), "vllm_req_per_s": round(2.5 + wave, 2),
+                            "vllm_ttft_avg_s": round(0.25 + 0.1 * abs(wave), 3), "vllm_e2e_avg_s": round(4 + wave, 2)})
         return {"schema_version": SCHEMA_VERSION, "hostname": host["name"],
                 "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(t)),
-                "os": {"name": host["os"], "kernel": host["kernel"]}, "gpus": gpus, "processes": procs}
+                "os": {"name": host["os"], "kernel": host["kernel"]}, "gpus": gpus, "processes": procs,
+                "host_metrics": metrics}
 
 
 def run_demo(store, stop):
@@ -571,7 +837,7 @@ def run_demo(store, stop):
         for minute in range(360, 0, -1):
             ts = now - minute * 60
             snap = clean_snapshot(fleet.snapshot(host, ts))
-            store.write_history(host["name"], snap["gpus"], ts)
+            store.write_history(host["name"], snap["gpus"], ts, snap["host_metrics"])
     started = time.time()
     last_host = fleet.hosts[-1]["name"]
     while not stop.is_set():

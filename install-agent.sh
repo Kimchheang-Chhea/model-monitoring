@@ -1,22 +1,24 @@
 #!/usr/bin/env bash
 # Install the GPU monitoring agent on a GPU server that reports to a hub elsewhere (systemd service).
 #
-#   sudo bash install-agent.sh --hub-url URL --token TOKEN [--hostname NAME] [--ca-file FILE]
+#   sudo bash install-agent.sh --hub-url URL --token TOKEN [--hostname NAME] [--ca-file FILE] [--vllm-url URL]
 #   sudo bash install-agent.sh --uninstall        remove the service, code and config
 #   bash install-agent.sh --stage DIR ...         write files under DIR only (for testing)
 #
 # Get URL and TOKEN by running "sudo bash add-host.sh NAME" on the hub; it prints the whole command.
+# --vllm-url (for example http://127.0.0.1:8000/metrics) also records vLLM numbers; default: off.
 # --ca-file is the hub's root certificate (needed when the hub uses https with Caddy's own CA).
 # Safe to re-run: the config is rewritten and the service restarted.
 set -euo pipefail
 
-ACTION=install; STAGE=0; ROOT=""; HUB_URL=""; TOKEN=""; HOST_NAME=$(hostname -s); CA_SRC=""
+ACTION=install; STAGE=0; ROOT=""; HUB_URL=""; TOKEN=""; HOST_NAME=$(hostname -s); CA_SRC=""; VLLM_URL=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --hub-url) HUB_URL=${2:?}; shift ;;
     --token) TOKEN=${2:?}; shift ;;
     --hostname) HOST_NAME=${2:?}; shift ;;
     --ca-file) CA_SRC=${2:?}; shift ;;
+    --vllm-url) VLLM_URL=${2:?}; shift ;;
     --uninstall) ACTION=uninstall ;;
     --stage) STAGE=1; ROOT=${2:?--stage needs a directory}; shift ;;
     -h|--help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
@@ -49,6 +51,7 @@ fi
 if [[ $HUB_URL == https://* && -z $CA_SRC ]]; then
   echo "note: https without --ca-file works only if the hub's certificate is from a public CA (not Caddy's own CA)."
 fi
+[[ -z $VLLM_URL || $VLLM_URL =~ ^https?://[^[:space:]\"\\]+$ ]] || die "--vllm-url must look like http://127.0.0.1:8000/metrics"
 [[ -z $CA_SRC || -f $CA_SRC ]] || die "CA file not found: $CA_SRC"
 [[ -f $SRC/agent.py ]] || die "agent.py not found next to this script ($SRC)"
 command -v python3 >/dev/null || die "python3 not found"
@@ -85,7 +88,10 @@ cat > "$CFG" <<EOT
   "hostname": "$HOST_NAME",
   "interval_seconds": 10,
   "timeout_seconds": 5,
-  "ca_file": "$CA_DST"
+  "ca_file": "$CA_DST",
+  "extended_metrics": true,
+  "disk_path": "/",
+  "vllm_metrics_url": "$VLLM_URL"
 }
 EOT
 chmod 640 "$CFG"; own root:gpuagent "$CFG"

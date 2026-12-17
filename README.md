@@ -64,3 +64,20 @@ On the hub: `sudo bash add-host.sh gpu02` creates a token and prints the command
 On the new server (needs `agent.py`, `install-agent.sh` and the hub's root certificate): run that command.
 `sudo bash add-host.sh gpu02 --remove` revokes it, `--list` shows the registered names.
 `bash test_add_agent.sh` runs the end-to-end checks (staged install, real hub, fake nvidia-smi).
+
+### Metrics in the history window
+
+Clicking a host name opens its history window. The **Metrics** button there opens a panel of checkboxes (47 metrics in 8 groups) and shows one chart per ticked metric. The main dashboard is unchanged.
+
+- Per GPU: utilisation (GPU, memory controller, video encoder and decoder), memory, temperature (GPU and memory), power draw and limit, fan, shader and memory clocks, performance state, throttle reasons, ECC errors, retired pages, PCIe generation and width.
+- Per host: CPU, load average, RAM, swap, root disk usage, disk and network throughput, Xid errors since boot, uptime.
+- vLLM (optional): requests running and waiting, KV-cache use, prompt and generated tokens per second, requests per second, average time to first token and request latency.
+- The agent asks `nvidia-smi` which fields it supports and reads only those, so a metric a card does not have simply shows "No data". Defaults are the three original charts.
+- **Saved per user.** The proxy passes the login name to the hub (`X-Gpu-User`), and each person's ticked metrics are stored under it in the hub database. They follow the user to any browser or device. Without a login (an SSH tunnel, the demo) the choice is saved in that browser only. The header is trusted only from this machine, and saving requires an `X-Requested-With` header so another website cannot change it.
+- Existing history is kept. The database is upgraded in place when the hub starts, and old rows show empty for the new metrics.
+- vLLM: set `"vllm_metrics_url": "http://127.0.0.1:8000/metrics"` in `/etc/gpu-agent/config.json` (or `--vllm-url` with `install-agent.sh`, `VLLM_METRICS_URL` with `install-fleet.sh`) and restart `gpu-agent`. Set `"extended_metrics": false` to turn the extra metrics off.
+- Xid errors need permission to read the kernel log (`dmesg`). The agent runs unprivileged, so this metric stays empty unless you allow it (`sysctl kernel.dmesg_restrict=0`, which lets every local user read the kernel log).
+
+Upgrading an installed hub: copy the new files, then `sudo bash install-fleet.sh` (updates hub and local agent, keeps tokens and history) and `sudo bash install-proxy.sh` (adds the login-name header). Other servers: copy the new `agent.py` next to `install-agent.sh` and re-run the same install command.
+
+Tests: `python3 -m unittest test_hub test_agent test_hub_metrics test_agent_extras`, `bash test_proxy.sh`, `bash test_add_agent.sh`.

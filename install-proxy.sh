@@ -209,17 +209,23 @@ ${ADDR}:${PORT} {
     # Agents on other servers authenticate with their own token, checked by the hub.
     @ingest path /api/ingest
     handle @ingest {
-${skip_ingest}        reverse_proxy 127.0.0.1:${HUB_PORT}
+${skip_ingest}        reverse_proxy 127.0.0.1:${HUB_PORT} {
+            header_up -X-Gpu-User
+        }
     }
 
     # Everything else needs a dashboard login. Requests that fail the login are always logged;
     # the dashboard's automatic refresh is not logged once the user is logged in.
+    # The login name is passed to the hub (header X-Gpu-User, always overwritten here) so that each
+    # person's dashboard choices can be saved under their own account.
     handle {
         route {
             $1 {
                 import ${USERS_REAL}
             }
-${skip_poll}            reverse_proxy 127.0.0.1:${HUB_PORT}
+${skip_poll}            reverse_proxy 127.0.0.1:${HUB_PORT} {
+                header_up X-Gpu-User {http.auth.user.id}
+            }
         }
     }
 }

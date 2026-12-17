@@ -10,6 +10,7 @@
 #   HUB_PORT=8091          port the hub listens on (the old model-monitoring dashboard uses 8090)
 #   HUB_LISTEN=127.0.0.1   use 0.0.0.0 to reach the dashboard from your LAN (it has no login: LAN only)
 #   AGENT_HOSTNAME=<name>  name this machine reports under (default: short hostname)
+#   VLLM_METRICS_URL=http://127.0.0.1:8000/metrics   also record vLLM numbers (default: off)
 #
 # Re-running regenerates both config files from these settings. The tokens file is kept, and an
 # existing token for this host is reused.
@@ -37,6 +38,7 @@ DEST=/opt/gpu-fleet
 HUB_PORT=${HUB_PORT:-8091}
 HUB_LISTEN=${HUB_LISTEN:-127.0.0.1}
 HOST_NAME=${AGENT_HOSTNAME:-$(hostname -s)}
+VLLM_URL=${VLLM_METRICS_URL:-}
 UNITDIR=/etc/systemd/system
 
 if [[ $STAGE -eq 0 && $EUID -ne 0 ]]; then
@@ -67,6 +69,7 @@ fi
 
 # ---------------------------------------------------------------- preflight
 [[ $HOST_NAME =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || die "hostname '$HOST_NAME' has characters the hub does not accept; set AGENT_HOSTNAME to letters, digits, '.', '_' or '-'"
+[[ -z $VLLM_URL || $VLLM_URL =~ ^https?://[^[:space:]\"\\]+$ ]] || die "VLLM_METRICS_URL must look like http://127.0.0.1:8000/metrics"
 [[ $HUB_PORT =~ ^[0-9]+$ && $HUB_PORT -ge 1 && $HUB_PORT -le 65535 ]] || die "HUB_PORT must be 1-65535"
 for f in hub.py hub.html agent.py; do [[ -f "$SRC/$f" ]] || die "$f not found next to this script ($SRC)"; done
 command -v python3 >/dev/null || die "python3 not found"
@@ -151,7 +154,10 @@ cat > "$AGENTCFG" <<EOF
   "hostname": "$HOST_NAME",
   "interval_seconds": 10,
   "timeout_seconds": 5,
-  "ca_file": ""
+  "ca_file": "",
+  "extended_metrics": true,
+  "disk_path": "/",
+  "vllm_metrics_url": "$VLLM_URL"
 }
 EOF
 chmod 640 "$AGENTCFG"; own root:gpuagent "$AGENTCFG"

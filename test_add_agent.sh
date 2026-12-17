@@ -50,6 +50,12 @@ check "unit runs as gpuagent with limits" "grep -q 'User=gpuagent' $S/etc/system
 ia --hub-url "$HUB_URL" --token "$TOKEN" --hostname gpu02 >/dev/null 2>&1
 check "re-run without CA clears ca_file and is idempotent" "python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))[\"ca_file\"]==\"\"' $S/etc/gpu-agent/config.json"
 
+out=$(ia --hub-url http://x/api/ingest --token "$TOKEN" --vllm-url 'http://x"y' 2>&1); rc=$?; check "rejects a bad --vllm-url" "[[ $rc -ne 0 ]]"
+ia --hub-url "$HUB_URL" --token "$TOKEN" --hostname gpu02 --vllm-url http://127.0.0.1:8000/metrics >/dev/null 2>&1
+check "--vllm-url lands in the config, extended metrics on" "python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); assert c[\"vllm_metrics_url\"]==\"http://127.0.0.1:8000/metrics\" and c[\"extended_metrics\"] is True and c[\"disk_path\"]==\"/\"' $S/etc/gpu-agent/config.json"
+ia --hub-url "$HUB_URL" --token "$TOKEN" --hostname gpu02 >/dev/null 2>&1
+check "without --vllm-url it is empty (off)" "python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))[\"vllm_metrics_url\"]==\"\"' $S/etc/gpu-agent/config.json"
+
 mkdir -p "$W/bin"
 cat > "$W/bin/nvidia-smi" <<'PYEOF'
 #!/usr/bin/env python3
