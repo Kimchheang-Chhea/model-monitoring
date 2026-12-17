@@ -57,3 +57,10 @@ Options: `--name ADDR` (address in the certificate, default: first IP of the mac
 - Who logged in: `sudo ./dashboard-users.sh logins [DAYS]` (per user: requests, last seen, IP; wrong-password attempts per IP) and `sudo ./dashboard-users.sh log [N]`. Logs are kept 90 days at `/var/log/caddy/gpu-hub-access.log`.
 - Not included: two-factor login, lockout after failed attempts. The log records failed attempts but not the username that was tried.
 - `bash test_proxy.sh` checks the scripts with a stand-in `caddy`. It cannot check Caddy syntax; the installer runs the server's own `caddy validate` and rolls back if it fails.
+
+### Add another GPU server
+
+On the hub: `sudo bash add-host.sh gpu02` creates a token and prints the command for the new server.
+On the new server (needs `agent.py`, `install-agent.sh` and the hub's root certificate): run that command.
+`sudo bash add-host.sh gpu02 --remove` revokes it, `--list` shows the registered names.
+`bash test_add_agent.sh` runs the end-to-end checks (staged install, real hub, fake nvidia-smi).

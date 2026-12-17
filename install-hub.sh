@@ -143,6 +143,6 @@ echo
 echo "Done. Tokens file: /etc/gpu-hub/tokens.txt (hostname and token per line; re-read automatically)."
 if [[ ${#NEW_TOKENS[@]} -gt 0 ]]; then
   echo "Next: install the agent on each GPU server. On this server:"
-  echo "  sudo bash install-agent.sh --hub-url http://127.0.0.1:${PORT}/api/ingest --token-from /etc/gpu-hub/tokens.txt"
+  echo "  sudo bash add-host.sh NAME   (prints the install-agent.sh command for the new server)"
 fi
 echo "Logs: journalctl -u gpu-hub -f"
