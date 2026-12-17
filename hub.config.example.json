@@ -1,0 +1,9 @@
+{
+  "listen": "127.0.0.1",
+  "port": 8090,
+  "offline_after_seconds": 30,
+  "history_interval_seconds": 60,
+  "retention_days": 90,
+  "database": "/var/lib/gpu-hub/metrics.db",
+  "tokens_file": "/etc/gpu-hub/tokens.txt"
+}

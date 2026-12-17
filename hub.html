@@ -1,0 +1,403 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0e1013">
+<title>GPU Monitoring</title>
+<style>
+:root{--bg:#0e1013;--panel:#14171c;--head:#1a1e25;--line:#262b33;--text:#d7dce3;--muted:#8b94a1;--accent:#6ea8fe;--hot:#5c1f24;--hottext:#ffb3b3;--warm:#f0b24a;--ok:#4cc38a;--bad:#e5707e}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:13px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+header{display:flex;flex-wrap:wrap;gap:12px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--line);position:sticky;top:0;background:var(--bg);z-index:5}
+h1{font-size:18px;margin:0;font-weight:600}
+h2{font-size:16px;margin:22px 0 8px;font-weight:600}
+main{padding:0 16px 40px}
+#q{flex:1 1 260px;max-width:460px;background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:7px 10px;font:inherit}
+#q:focus{outline:1px solid var(--accent)}
+#status{margin-left:auto;color:var(--muted);font-size:12px}
+#status.err{color:var(--bad)}
+#summary{display:flex;flex-wrap:wrap;gap:10px;margin:14px 0 0}
+.chip{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px 12px;min-width:120px}
+.chip b{display:block;font-size:18px;font-weight:600}
+.chip span{color:var(--muted);font-size:12px}
+.scroll{overflow:auto;border:1px solid var(--line);border-radius:8px;background:var(--panel)}
+#gpuWrap{max-height:70vh}
+#procWrap,#imgWrap{max-height:50vh}
+table{border-collapse:collapse;width:100%;white-space:nowrap}
+th,td{padding:5px 10px;border-bottom:1px solid var(--line);text-align:left}
+th{position:sticky;top:0;background:var(--head);color:var(--muted);font-weight:600;cursor:pointer;user-select:none;z-index:1}
+th:hover{color:var(--text)}
+th .ar{display:inline-block;width:10px;color:var(--accent)}
+td.n,th.n{text-align:right}
+tbody tr:hover{background:#181c23}
+tr.off td{opacity:.45}
+td.hot{background:var(--hot);color:var(--hottext)}
+td.warm{color:var(--warm)}
+td.cmd{max-width:520px;overflow:hidden;text-overflow:ellipsis;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px}
+a.host{color:var(--accent);cursor:pointer;text-decoration:none}
+a.host:hover{text-decoration:underline}
+.badge{display:inline-block;padding:1px 8px;border-radius:10px;font-size:11px}
+.badge.on{background:#12362a;color:var(--ok)}
+.badge.off{background:#3a1c22;color:var(--bad)}
+.empty{padding:18px;color:var(--muted)}
+.note{color:var(--muted);font-size:12px;margin:6px 2px 0}
+dialog{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:0;width:min(900px,95vw)}
+dialog::backdrop{background:rgba(0,0,0,.6)}
+.dh{display:flex;gap:12px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--line)}
+.dh b{font-size:15px;margin-right:auto}
+.dh select,.dh button{background:var(--head);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:5px 10px;font:inherit;cursor:pointer}
+.dh a{color:var(--accent);font-size:12px}
+#hCharts{padding:8px 16px 16px;max-height:75vh;overflow:auto}
+.ct{margin:12px 0 4px;font-weight:600}
+canvas{width:100%;height:170px;display:block}
+.legend{display:flex;flex-wrap:wrap;gap:4px 12px;color:var(--muted);font-size:12px;margin-top:4px}
+.legend i{display:inline-block;width:10px;height:3px;margin-right:5px;vertical-align:3px}
+</style>
+</head>
+<body>
+<header>
+  <h1>GPU Monitoring</h1>
+  <input id="q" type="search" placeholder="Filter by host, GPU, user, command..." aria-label="Filter rows" autocomplete="off">
+  <span id="status">Loading...</span>
+</header>
+<main>
+  <div id="summary"></div>
+  <h2>GPU Usage</h2>
+  <div class="scroll" id="gpuWrap"><table id="gpuTable"></table></div>
+  <h2>Processes</h2>
+  <div class="scroll" id="procWrap"><table id="procTable"></table></div>
+  <div class="note" id="procNote"></div>
+  <h2>Image Info</h2>
+  <div class="scroll" id="imgWrap"><table id="imgTable"></table></div>
+</main>
+<dialog id="hist">
+  <div class="dh">
+    <b id="hTitle"></b>
+    <select id="hRange" aria-label="History range">
+      <option value="1">Last hour</option><option value="6" selected>Last 6 hours</option>
+      <option value="24">Last 24 hours</option><option value="168">Last 7 days</option>
+    </select>
+    <a id="hCsv" href="#">CSV</a>
+    <button id="hClose" type="button">Close</button>
+  </div>
+  <div id="hCharts"></div>
+</dialog>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const REFRESH_MS = 5000;
+const MAX_PROC_ROWS = 1000;
+const state = {q: "", hosts: [], ok: false};
+
+const fmt = {
+  mib: v => v == null ? "-" : Math.round(v).toLocaleString() + " MiB",
+  pct: v => v == null ? "-" : Math.round(v) + " %",
+  temp: v => v == null ? "-" : Math.round(v) + " \u00b0C",
+  watt: v => v == null ? "-" : v.toFixed(1) + " W",
+  cpu: v => v == null ? "-" : v.toFixed(1) + " %",
+  age: v => v == null ? "-" : v < 90 ? Math.round(v) + " s ago" : v < 5400 ? Math.round(v / 60) + " min ago" : (v / 3600).toFixed(1) + " h ago",
+};
+
+const TABLES = {
+  gpu: {
+    el: "gpuTable", sort: {k: "hostname", dir: 1}, empty: "No GPU data yet. Waiting for agents to report.",
+    cols: [
+      {k: "hostname", l: "Hostname", t: "s", host: true},
+      {k: "index", l: "Index", t: "n"},
+      {k: "name", l: "GPU", t: "s"},
+      {k: "memory_free_mib", l: "Memory free", t: "n", f: fmt.mib},
+      {k: "memory_used_mib", l: "Memory used", t: "n", f: fmt.mib},
+      {k: "memory_total_mib", l: "Memory total", t: "n", f: fmt.mib},
+      {k: "util_gpu_pct", l: "GPU util", t: "n", f: fmt.pct, hot: 90},
+      {k: "util_mem_pct", l: "Mem util", t: "n", f: fmt.pct, hot: 90},
+      {k: "temp_c", l: "Temp", t: "n", f: fmt.temp, warm: 80},
+      {k: "power_w", l: "Power", t: "n", f: fmt.watt},
+      {k: "users", l: "Users", t: "s"},
+      {k: "age", l: "Last seen", t: "n", f: fmt.age},
+    ],
+  },
+  proc: {
+    el: "procTable", sort: {k: "used_gpu_memory_mib", dir: -1}, empty: "No GPU processes running.",
+    cols: [
+      {k: "hostname", l: "Hostname", t: "s", host: true},
+      {k: "gpu_index", l: "GPU", t: "n"},
+      {k: "pid", l: "PID", t: "n"},
+      {k: "process_name", l: "Process", t: "s"},
+      {k: "used_gpu_memory_mib", l: "GPU memory", t: "n", f: fmt.mib},
+      {k: "user", l: "User", t: "s"},
+      {k: "cpu_pct", l: "%CPU", t: "n", f: fmt.cpu},
+      {k: "command", l: "Command", t: "s", cmd: true},
+    ],
+  },
+  img: {
+    el: "imgTable", sort: {k: "hostname", dir: 1}, empty: "No hosts yet.",
+    cols: [
+      {k: "hostname", l: "Hostname", t: "s", host: true},
+      {k: "status", l: "Status", t: "s", status: true},
+      {k: "os_name", l: "OS", t: "s"},
+      {k: "kernel", l: "Kernel", t: "s"},
+      {k: "gpu_count", l: "GPUs", t: "n"},
+      {k: "age", l: "Last seen", t: "n", f: fmt.age},
+    ],
+  },
+};
+
+function cmp(a, b, t) {
+  if (a == null && b == null) return 0;
+  if (a == null) return 1;
+  if (b == null) return -1;
+  if (t === "n") return a - b;
+  return String(a).localeCompare(String(b), undefined, {numeric: true, sensitivity: "base"});
+}
+
+function buildRows() {
+  const gpu = [], proc = [], img = [];
+  for (const h of state.hosts) {
+    const base = {hostname: h.hostname, online: h.online, age: h.age_seconds};
+    for (const g of h.gpus) {
+      const users = [...new Set(h.processes.filter(p => p.gpu_index === g.index && p.user).map(p => p.user))].sort();
+      gpu.push(Object.assign({users: users.join(", ")}, g, base));
+    }
+    for (const p of h.processes) proc.push(Object.assign({}, p, base));
+    img.push(Object.assign({status: h.online ? "online" : "offline", os_name: h.os.name, kernel: h.os.kernel,
+                            gpu_count: h.gpus.length}, base));
+  }
+  return {gpu, proc, img};
+}
+
+function rowText(row, cols) {
+  return (cols.map(c => row[c.k]).join(" ") + " " + (row.online ? "online" : "offline")).toLowerCase();
+}
+
+function renderTable(name, rows) {
+  const T = TABLES[name], table = $(T.el);
+  const q = state.q;
+  if (q) rows = rows.filter(r => rowText(r, T.cols).includes(q));
+  const s = T.sort, col = T.cols.find(c => c.k === s.k) || T.cols[0];
+  rows = rows.slice().sort((a, b) => s.dir * cmp(a[col.k], b[col.k], col.t) || cmp(a.hostname, b.hostname, "s") || cmp(a.index, b.index, "n"));
+  let note = "";
+  if (name === "proc" && rows.length > MAX_PROC_ROWS) {
+    note = "Showing the first " + MAX_PROC_ROWS + " of " + rows.length + " processes. Use the filter to narrow down.";
+    rows = rows.slice(0, MAX_PROC_ROWS);
+  }
+  if (name === "proc") $("procNote").textContent = note;
+
+  const thead = document.createElement("thead"), hr = document.createElement("tr");
+  for (const c of T.cols) {
+    const th = document.createElement("th");
+    th.className = c.t;
+    th.textContent = c.l + " ";
+    const ar = document.createElement("span");
+    ar.className = "ar";
+    ar.textContent = c.k === s.k ? (s.dir > 0 ? "\u25b2" : "\u25bc") : "";
+    th.appendChild(ar);
+    th.onclick = () => {
+      if (T.sort.k === c.k) T.sort.dir = -T.sort.dir; else T.sort = {k: c.k, dir: c.t === "n" ? -1 : 1};
+      draw();
+    };
+    hr.appendChild(th);
+  }
+  thead.appendChild(hr);
+
+  const tbody = document.createElement("tbody");
+  const frag = document.createDocumentFragment();
+  for (const r of rows) {
+    const tr = document.createElement("tr");
+    if (!r.online) tr.className = "off";
+    for (const c of T.cols) {
+      const td = document.createElement("td");
+      const v = r[c.k];
+      const cls = [c.t === "n" ? "n" : ""];
+      if (c.hot && v != null && v >= c.hot) cls.push("hot");
+      if (c.warm && v != null && v >= c.warm) cls.push("warm");
+      if (c.cmd) cls.push("cmd");
+      td.className = cls.join(" ").trim();
+      if (c.host) {
+        const a = document.createElement("a");
+        a.className = "host";
+        a.textContent = v;
+        a.title = "Show history for " + v;
+        a.onclick = () => openHistory(v);
+        td.appendChild(a);
+      } else if (c.status) {
+        const b = document.createElement("span");
+        b.className = "badge " + (r.online ? "on" : "off");
+        b.textContent = v;
+        td.appendChild(b);
+      } else {
+        td.textContent = c.f ? c.f(v) : (v == null || v === "" ? "-" : v);
+        if (c.cmd && v) td.title = v;
+      }
+      tr.appendChild(td);
+    }
+    frag.appendChild(tr);
+  }
+  tbody.appendChild(frag);
+  table.replaceChildren(thead, tbody);
+  if (!rows.length) {
+    const wrap = table.parentElement;
+    let e = wrap.querySelector(".empty");
+    if (!e) { e = document.createElement("div"); e.className = "empty"; wrap.appendChild(e); }
+    e.textContent = q ? "No rows match the filter." : T.empty;
+  } else {
+    const e = table.parentElement.querySelector(".empty");
+    if (e) e.remove();
+  }
+}
+
+function renderSummary() {
+  const online = state.hosts.filter(h => h.online);
+  const gpus = online.flatMap(h => h.gpus);
+  const busy = gpus.filter(g => (g.util_gpu_pct || 0) >= 10).length;
+  const used = gpus.reduce((a, g) => a + (g.memory_used_mib || 0), 0);
+  const total = gpus.reduce((a, g) => a + (g.memory_total_mib || 0), 0);
+  const procs = online.reduce((a, h) => a + h.processes.length, 0);
+  const items = [
+    [online.length + " / " + state.hosts.length, "hosts online"],
+    [gpus.length, "GPUs online"],
+    [busy + " / " + gpus.length, "GPUs busy (>= 10 %)"],
+    [total ? Math.round(100 * used / total) + " %" : "-", "GPU memory in use"],
+    [procs, "GPU processes"],
+  ];
+  const box = $("summary");
+  box.replaceChildren();
+  for (const [value, label] of items) {
+    const d = document.createElement("div"), b = document.createElement("b"), s = document.createElement("span");
+    d.className = "chip";
+    b.textContent = value;
+    s.textContent = label;
+    d.append(b, s);
+    box.appendChild(d);
+  }
+}
+
+function draw() {
+  const rows = buildRows();
+  renderSummary();
+  renderTable("gpu", rows.gpu);
+  renderTable("proc", rows.proc);
+  renderTable("img", rows.img);
+}
+
+async function refresh() {
+  const status = $("status");
+  try {
+    const res = await fetch("api/latest", {cache: "no-store", signal: AbortSignal.timeout(8000)});
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const data = await res.json();
+    state.hosts = data.hosts;
+    state.interval = data.history_interval_seconds;
+    state.ok = true;
+    draw();
+    status.className = "";
+    status.textContent = "Updated " + new Date().toLocaleTimeString();
+  } catch (err) {
+    state.ok = false;
+    status.className = "err";
+    status.textContent = "Hub unreachable (" + err.message + "). Showing last data.";
+  }
+}
+
+let timer = null;
+function schedule() {
+  clearInterval(timer);
+  if (!document.hidden) timer = setInterval(refresh, REFRESH_MS);
+}
+document.addEventListener("visibilitychange", () => { schedule(); if (!document.hidden) refresh(); });
+$("q").addEventListener("input", e => { state.q = e.target.value.trim().toLowerCase(); draw(); });
+
+/* ---------- history dialog ---------- */
+const COLORS = ["#6ea8fe", "#4cc38a", "#f0b24a", "#e5707e", "#b79cff", "#4fd1d9", "#e8a0e0", "#a3d65c"];
+let histHost = null;
+
+function drawChart(canvas, series, ymax, unit, t0, t1) {
+  const dpr = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  canvas.width = w * dpr; canvas.height = h * dpr;
+  const c = canvas.getContext("2d");
+  c.scale(dpr, dpr);
+  const L = 42, R = 8, T = 8, B = 20, pw = w - L - R, ph = h - T - B;
+  c.font = "11px system-ui, sans-serif";
+  c.strokeStyle = "#262b33"; c.fillStyle = "#8b94a1"; c.lineWidth = 1;
+  for (let i = 0; i <= 4; i++) {
+    const y = T + ph - ph * i / 4;
+    c.beginPath(); c.moveTo(L, y); c.lineTo(w - R, y); c.stroke();
+    c.textAlign = "right"; c.fillText(Math.round(ymax * i / 4) + unit, L - 5, y + 4);
+  }
+  const fmtT = ts => new Date(ts * 1000).toLocaleString([], {month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"});
+  c.textAlign = "left"; c.fillText(fmtT(t0), L, h - 4);
+  c.textAlign = "right"; c.fillText(fmtT(t1), w - R, h - 4);
+  const span = Math.max(1, t1 - t0);
+  series.forEach((s, i) => {
+    c.strokeStyle = COLORS[i % COLORS.length]; c.lineWidth = 1.4; c.beginPath();
+    let pen = false;
+    for (const [t, v] of s.pts) {
+      if (v == null) { pen = false; continue; }
+      const x = L + pw * (t - t0) / span, y = T + ph - ph * Math.min(v, ymax) / ymax;
+      if (pen) c.lineTo(x, y); else { c.moveTo(x, y); pen = true; }
+    }
+    c.stroke();
+  });
+}
+
+async function loadHistory() {
+  const box = $("hCharts"), hours = $("hRange").value;
+  $("hCsv").href = "api/export?host=" + encodeURIComponent(histHost) + "&hours=" + hours;
+  box.replaceChildren();
+  let data;
+  try {
+    const res = await fetch("api/history?host=" + encodeURIComponent(histHost) + "&hours=" + hours, {cache: "no-store"});
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    data = await res.json();
+  } catch (err) {
+    box.textContent = "Could not load history: " + err.message;
+    return;
+  }
+  if (!data.points.length) {
+    box.textContent = "No history in this range yet. History is stored once every " + (state.interval || 60) + " seconds.";
+    return;
+  }
+  const byGpu = new Map();
+  for (const p of data.points) {
+    if (!byGpu.has(p.gpu_index)) byGpu.set(p.gpu_index, []);
+    byGpu.get(p.gpu_index).push(p);
+  }
+  const idx = [...byGpu.keys()].sort((a, b) => a - b);
+  const t0 = data.points[0].ts, t1 = Math.max(data.points[data.points.length - 1].ts, t0 + 60);
+  const defs = [
+    ["GPU utilization", "%", 100, p => p.util_gpu_pct],
+    ["GPU memory used", "%", 100, p => p.memory_total_mib ? 100 * p.memory_used_mib / p.memory_total_mib : null],
+    ["Temperature", " \u00b0C", 100, p => p.temp_c],
+  ];
+  for (const [title, unit, ymax, get] of defs) {
+    const ct = document.createElement("div"); ct.className = "ct"; ct.textContent = title;
+    const cv = document.createElement("canvas");
+    const lg = document.createElement("div"); lg.className = "legend";
+    box.append(ct, cv, lg);
+    const series = idx.map(i => ({pts: byGpu.get(i).map(p => [p.ts, get(p)])}));
+    idx.forEach((i, n) => {
+      const s = document.createElement("span"), k = document.createElement("i");
+      k.style.background = COLORS[n % COLORS.length];
+      s.append(k, "GPU " + i);
+      lg.appendChild(s);
+    });
+    drawChart(cv, series, ymax, unit.trim() === "%" ? "%" : "\u00b0", t0, t1);
+  }
+}
+
+function openHistory(host) {
+  histHost = host;
+  $("hTitle").textContent = host + " history";
+  $("hist").showModal();
+  loadHistory();
+}
+$("hRange").onchange = loadHistory;
+$("hClose").onclick = () => $("hist").close();
+$("hist").addEventListener("click", e => { if (e.target === $("hist")) $("hist").close(); });
+
+refresh();
+schedule();
+</script>
+</body>
+</html>

@@ -1,0 +1,6 @@
+# One line per GPU server: hostname, a space, then that server's secret token.
+# Generate a token with:  openssl rand -hex 32
+# The hostname must match what the agent reports (the server's system hostname by default).
+# Copy this file to the path set in "tokens_file", keep it mode 640, and never commit the real one.
+gpu19 replace-with-64-hex-characters-from-openssl-rand
+gpu21 replace-with-64-hex-characters-from-openssl-rand
