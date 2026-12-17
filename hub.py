@@ -68,9 +68,11 @@ def log(message):
 # ymax    fixed top of the chart axis (None = fit to the data)
 # default shown when a user has not chosen metrics yet
 
-def _metric(mid, label, unit, group, scope, col="same", agg="avg", ymax=None, default=False, hidden=False):
+def _metric(mid, label, unit, group, scope, col="same", agg="avg", ymax=None, default=False, hidden=False,
+            weight=None):
     return {"id": mid, "label": label, "unit": unit, "group": group, "scope": scope,
-            "col": mid if col == "same" else col, "agg": agg, "ymax": ymax, "default": default, "hidden": hidden}
+            "col": mid if col == "same" else col, "agg": agg, "ymax": ymax, "default": default, "hidden": hidden,
+            "weight": weight}
 
 
 G, H = "gpu", "host"
@@ -121,8 +123,10 @@ METRICS = [
     _metric("vllm_prompt_tps", "vLLM prompt tokens", "tok/s", "vLLM", H),
     _metric("vllm_gen_tps", "vLLM generated tokens", "tok/s", "vLLM", H),
     _metric("vllm_req_per_s", "vLLM requests finished", "req/s", "vLLM", H),
-    _metric("vllm_ttft_avg_s", "vLLM time to first token (average)", "s", "vLLM", H),
-    _metric("vllm_e2e_avg_s", "vLLM request latency (average)", "s", "vLLM", H),
+    # Latency averages exist only for readings in which a request finished; when a minute is averaged they are
+    # weighted by the request rate of the same reading, so a busy moment counts more than a single request.
+    _metric("vllm_ttft_avg_s", "vLLM time to first token (average)", "s", "vLLM", H, weight="vllm_req_per_s"),
+    _metric("vllm_e2e_avg_s", "vLLM request latency (average)", "s", "vLLM", H, weight="vllm_req_per_s"),
 ]
 METRIC_BY_ID = {m["id"]: m for m in METRICS}
 GPU_BASIC_IDS = {"util_gpu_pct", "util_mem_pct", "memory_used_mib", "memory_total_mib", "temp_c", "power_w"}
@@ -337,6 +341,7 @@ class Store:
         self.lock = threading.Lock()
         self.hosts = {}
         self.last_hist = {}
+        self.acc = {}               # host -> readings gathered since the last history row
         self.last_ingest = None
         self.dblock = threading.Lock()
         db_path = Path(cfg["database"])
@@ -371,11 +376,61 @@ class Store:
         with self.lock:
             self.hosts[host] = {"snap": snap, "received_at": now}
             self.last_ingest = max(now, self.last_ingest or 0)
+            self._accumulate(host, snap)
             due = now - self.last_hist.get(host, 0) >= self.cfg["history_interval_seconds"]
             if due:
                 self.last_hist[host] = now
+                gpus, host_metrics = self._drain(host)
         if due:
-            self.write_history(host, snap["gpus"], now, snap.get("host_metrics"))
+            self.write_history(host, gpus, now, host_metrics)
+
+    # A history row is the average (or the maximum, for counters) of every reading since the previous row, not a
+    # single reading: short events such as one finished request or a brief load spike are not lost.
+    def _accumulate(self, host, snap):
+        acc = self.acc.setdefault(host, {"gpu": {}, "host": {}})
+        for g in snap["gpus"]:
+            slots = acc["gpu"].setdefault(g["index"], {})
+            for m in GPU_STORED:
+                value = g.get(m["id"])
+                if value is not None:
+                    self._add(slots, m["id"], value, 1.0)
+        metrics = snap.get("host_metrics") or {}
+        for m in HOST_STORED:
+            value = metrics.get(m["id"])
+            if value is None:
+                continue
+            weight = 1.0
+            if m["weight"]:
+                weight = metrics.get(m["weight"]) or 0.0
+            if weight > 0:
+                self._add(acc["host"], m["id"], value, weight)
+
+    @staticmethod
+    def _add(slots, mid, value, weight):
+        slot = slots.get(mid)
+        if slot is None:
+            slots[mid] = [value * weight, weight, value]
+        else:
+            slot[0] += value * weight
+            slot[1] += weight
+            slot[2] = max(slot[2], value)
+
+    def _drain(self, host):
+        acc = self.acc.pop(host, {"gpu": {}, "host": {}})
+
+        def collapse(slots, metrics):
+            out = {}
+            for m in metrics:
+                slot = slots.get(m["id"])
+                if slot:
+                    out[m["id"]] = slot[2] if m["agg"] == "max" else slot[0] / slot[1]
+            return out
+        gpus = []
+        for index in sorted(acc["gpu"]):
+            row = {"index": index}
+            row.update(collapse(acc["gpu"][index], GPU_STORED))
+            gpus.append(row)
+        return gpus, collapse(acc["host"], HOST_STORED)
 
     def write_history(self, host, gpus, ts, host_metrics=None):
         cols = ["ts", "host", "gpu_index"] + [m["col"] for m in GPU_STORED]

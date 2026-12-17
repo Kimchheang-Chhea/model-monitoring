@@ -350,6 +350,100 @@ class PrefsTest(Base):
         self.assertEqual(self.put({"history_metrics": ["temp_c"]}, user="u1")[0], 200)   # existing users can still save
 
 
+class MinuteAverageTest(Base):
+    """A history row summarises every reading since the previous row, so short events are not lost."""
+
+    def feed(self, store, t0, readings):
+        """readings: list of (gpu0_util, gpu0_ecc, host_metrics) taken 10 s apart starting at t0."""
+        for i, (util, ecc, hm) in enumerate(readings):
+            snap = hub.clean_snapshot(payload(gpus=[gpu(0, util_gpu_pct=util, ecc_corrected=ecc),
+                                                    gpu(1, util_gpu_pct=100 - util)], host_metrics=hm))
+            store.ingest(snap, now=t0 + 10 * i)
+
+    def rows(self, store, table, col):
+        with store.dblock:
+            return store.db.execute("SELECT ts, %s FROM %s ORDER BY ts" % (col, table)).fetchall()
+
+    def test_gauge_is_the_average_of_the_minute_not_one_reading(self):
+        store = self.new_hub()
+        t0 = int(time.time()) - 3600
+        # reading 0 is written on its own (first ever); readings 1..6 make the next row
+        self.feed(store, t0, [(0, 0, {})] + [(0, 0, {}), (0, 0, {}), (0, 0, {}), (60, 0, {}), (0, 0, {}), (0, 0, {})])
+        rows = self.rows(store, "gpu_history", "util_gpu")
+        self.assertEqual(len(rows), 2 * 2)                       # two rows x two GPUs
+        row2 = [v for ts, v in rows if ts == t0 + 60]
+        self.assertEqual(sorted(row2), [10.0, 90.0])             # GPU0: (0+0+0+60+0+0)/6, GPU1 the mirror image
+
+    def test_counters_keep_the_maximum(self):
+        store = self.new_hub()
+        t0 = int(time.time()) - 3600
+        self.feed(store, t0, [(0, 0, {"host_xid_errors": 0})] +
+                  [(0, e, {"host_xid_errors": e}) for e in (0, 0, 5, 0, 0, 2)])
+        ecc = [v for ts, v in self.rows(store, "gpu_history", "ecc_corrected") if ts == t0 + 60]
+        self.assertEqual(ecc[0], 5.0)                            # MAX, not the mean (1.17) and not the last (2)
+        xid = [v for ts, v in self.rows(store, "host_history", "host_xid_errors")]
+        self.assertEqual(xid[-1], 5.0)
+
+    def test_latency_is_weighted_by_request_rate_and_ignores_readings_without_requests(self):
+        store = self.new_hub()
+        t0 = int(time.time()) - 3600
+        idle = {"vllm_req_per_s": 0.0, "vllm_gen_tps": 0.0}
+        busy1 = {"vllm_req_per_s": 3.0, "vllm_ttft_avg_s": 1.0, "vllm_e2e_avg_s": 2.0, "vllm_gen_tps": 12.0}
+        busy2 = {"vllm_req_per_s": 1.0, "vllm_ttft_avg_s": 5.0, "vllm_e2e_avg_s": 6.0, "vllm_gen_tps": 0.0}
+        self.feed(store, t0, [(0, 0, idle), (0, 0, busy1), (0, 0, idle), (0, 0, busy2), (0, 0, idle), (0, 0, idle), (0, 0, idle)])
+        with store.dblock:
+            row = store.db.execute("SELECT vllm_ttft_avg_s, vllm_e2e_avg_s, vllm_gen_tps FROM host_history "
+                                   "WHERE ts = ?", (t0 + 60,)).fetchone()
+        self.assertAlmostEqual(row[0], (1.0 * 3 + 5.0 * 1) / 4)      # 2.0, not the plain mean 3.0
+        self.assertAlmostEqual(row[1], (2.0 * 3 + 6.0 * 1) / 4)
+        self.assertAlmostEqual(row[2], 12.0 / 6)                     # rates are a plain average over all readings
+
+    def test_a_quiet_minute_has_no_latency_value(self):
+        store = self.new_hub()
+        t0 = int(time.time()) - 3600
+        idle = {"vllm_req_per_s": 0.0, "vllm_gen_tps": 0.0}
+        self.feed(store, t0, [(0, 0, idle)] * 7)
+        with store.dblock:
+            row = store.db.execute("SELECT vllm_ttft_avg_s, vllm_gen_tps FROM host_history WHERE ts = ?", (t0 + 60,)).fetchone()
+        self.assertIsNone(row[0])
+        self.assertEqual(row[1], 0.0)
+
+    def test_the_next_minute_starts_clean(self):
+        store = self.new_hub()
+        t0 = int(time.time()) - 3600
+        spike = {"vllm_req_per_s": 2.0, "vllm_ttft_avg_s": 9.0}
+        self.feed(store, t0, [(0, 0, {})] + [(90, 9, spike)] * 6)           # row at t0+60 holds the spike
+        self.feed(store, t0 + 70, [(30, 0, {"host_load1": 1.0})] * 6)                         # row at t0+120: nothing left over
+        util = {ts: v for ts, v in self.rows(store, "gpu_history", "util_gpu") if v in (30.0, 70.0, 90.0, 10.0)}
+        self.assertIn(t0 + 120, util)
+        row3 = [v for ts, v in self.rows(store, "gpu_history", "util_gpu") if ts == t0 + 120]
+        self.assertEqual(sorted(row3), [30.0, 70.0])
+        ecc3 = [v for ts, v in self.rows(store, "gpu_history", "ecc_corrected") if ts == t0 + 120]
+        self.assertEqual(ecc3[0], 0.0)
+        ttft3 = [v for ts, v in self.rows(store, "host_history", "vllm_ttft_avg_s") if ts == t0 + 120]
+        self.assertEqual(ttft3, [None])
+
+    def test_each_host_keeps_its_own_readings(self):
+        store = self.new_hub()
+        t0 = int(time.time()) - 3600
+        for i in range(7):
+            store.ingest(hub.clean_snapshot(payload("m1", gpus=[gpu(0, util_gpu_pct=10)])), now=t0 + 10 * i)
+            store.ingest(hub.clean_snapshot(payload("m2", gpus=[gpu(0, util_gpu_pct=80)])), now=t0 + 10 * i)
+        with store.dblock:
+            got = dict(store.db.execute("SELECT host, util_gpu FROM gpu_history WHERE ts = ?", (t0 + 60,)).fetchall())
+        self.assertEqual(got, {"m1": 10.0, "m2": 80.0})
+
+    def test_history_api_shows_the_averaged_row(self):
+        store = self.new_hub()
+        t0 = int(time.time()) - 600
+        idle = {"vllm_req_per_s": 0.0}
+        busy = {"vllm_req_per_s": 1.0, "vllm_ttft_avg_s": 0.2}
+        self.feed(store, t0, [(0, 0, idle), (0, 0, idle), (0, 0, busy), (0, 0, idle), (0, 0, idle), (0, 0, idle), (0, 0, idle)])
+        code, raw = self.call("/api/history?host=m1&hours=1")
+        points = json.loads(raw)["host_points"]
+        self.assertTrue(any(p["vllm_ttft_avg_s"] == 0.2 for p in points), points)
+
+
 class DemoTest(unittest.TestCase):
     def test_demo_snapshots_carry_every_metric_and_validate(self):
         fleet = hub.DemoFleet()
