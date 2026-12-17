@@ -42,6 +42,19 @@ a.host:hover{text-decoration:underline}
 .badge.off{background:#3a1c22;color:var(--bad)}
 .empty{padding:18px;color:var(--muted)}
 .note{color:var(--muted);font-size:12px;margin:6px 2px 0}
+.tool{display:flex;align-items:center;gap:6px;color:var(--muted);font-size:12px;cursor:pointer;user-select:none}
+.tb{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:5px 10px;font:inherit;cursor:pointer}
+.tb:hover:not(:disabled){border-color:var(--accent)}
+.tb:disabled{opacity:.4;cursor:default}
+th.ns{cursor:default}
+th.ns:hover{color:var(--muted)}
+td.num{color:var(--muted)}
+tr.grp td{background:var(--head);font-weight:600;cursor:pointer;user-select:none}
+tr.grp:hover td{background:#20252e}
+tr.grp:focus-visible{outline:1px solid var(--accent);outline-offset:-1px}
+.tg{display:inline-block;width:14px;color:var(--accent)}
+.gi{color:var(--muted);font-weight:400;margin-left:10px;font-size:12px}
+tr.grp .badge{margin-left:8px}
 dialog{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:0;width:min(900px,95vw)}
 dialog::backdrop{background:rgba(0,0,0,.6)}
 .dh{display:flex;gap:12px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--line)}
@@ -59,6 +72,9 @@ canvas{width:100%;height:170px;display:block}
 <header>
   <h1>GPU Monitoring</h1>
   <input id="q" type="search" placeholder="Filter by host, GPU, user, command..." aria-label="Filter rows" autocomplete="off">
+  <label class="tool"><input type="checkbox" id="grp"> Group by host</label>
+  <button type="button" class="tb" id="collapseAll">Collapse all</button>
+  <button type="button" class="tb" id="expandAll">Expand all</button>
   <span id="status">Loading...</span>
 </header>
 <main>
@@ -88,7 +104,17 @@ canvas{width:100%;height:170px;display:block}
 const $ = id => document.getElementById(id);
 const REFRESH_MS = 5000;
 const MAX_PROC_ROWS = 1000;
-const state = {q: "", hosts: [], ok: false};
+const store = {
+  get(k, d) { try { const v = localStorage.getItem("gpuhub." + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem("gpuhub." + k, JSON.stringify(v)); } catch (e) { /* storage unavailable: keep in memory only */ } },
+};
+const savedCollapsed = store.get("collapsed", []);
+const state = {
+  q: "", hosts: [], ok: false,
+  group: store.get("group", true) !== false,
+  collapsed: new Set(Array.isArray(savedCollapsed) ? savedCollapsed.filter(x => typeof x === "string") : []),
+};
+function saveUi() { store.set("group", state.group); store.set("collapsed", [...state.collapsed]); }
 
 const fmt = {
   mib: v => v == null ? "-" : Math.round(v).toLocaleString() + " MiB",
@@ -101,8 +127,9 @@ const fmt = {
 
 const TABLES = {
   gpu: {
-    el: "gpuTable", sort: {k: "hostname", dir: 1}, empty: "No GPU data yet. Waiting for agents to report.",
+    el: "gpuTable", sort: {k: "hostname", dir: 1}, empty: "No GPU data yet. Waiting for agents to report.", group: true,
     cols: [
+      {k: "_n", l: "#", t: "n", num: true, nosort: true},
       {k: "hostname", l: "Hostname", t: "s", host: true},
       {k: "index", l: "Index", t: "n"},
       {k: "name", l: "GPU", t: "s"},
@@ -118,7 +145,7 @@ const TABLES = {
     ],
   },
   proc: {
-    el: "procTable", sort: {k: "used_gpu_memory_mib", dir: -1}, empty: "No GPU processes running.",
+    el: "procTable", sort: {k: "used_gpu_memory_mib", dir: -1}, empty: "No GPU processes running.", group: true,
     cols: [
       {k: "hostname", l: "Hostname", t: "s", host: true},
       {k: "gpu_index", l: "GPU", t: "n"},
@@ -167,7 +194,50 @@ function buildRows() {
 }
 
 function rowText(row, cols) {
-  return (cols.map(c => row[c.k]).join(" ") + " " + (row.online ? "online" : "offline")).toLowerCase();
+  return (cols.filter(c => !c.num).map(c => row[c.k]).join(" ") + " " + (row.online ? "online" : "offline")).toLowerCase();
+}
+
+function groupRow(T, name, host, list, collapsed) {
+  const tr = document.createElement("tr");
+  tr.className = "grp" + (list[0].online ? "" : " off");
+  tr.dataset.host = host;
+  tr.tabIndex = 0;
+  tr.setAttribute("role", "button");
+  tr.setAttribute("aria-expanded", String(!collapsed));
+  const td = document.createElement("td");
+  td.colSpan = T.cols.length;
+  const arrow = document.createElement("span");
+  arrow.className = "tg";
+  arrow.textContent = collapsed ? "\u25b8" : "\u25be";
+  const a = document.createElement("a");
+  a.className = "host";
+  a.textContent = host;
+  a.title = "Show history for " + host;
+  a.onclick = e => { e.stopPropagation(); openHistory(host); };
+  const info = document.createElement("span");
+  info.className = "gi";
+  if (name === "gpu") {
+    const busy = list.filter(r => (r.util_gpu_pct || 0) >= 10).length;
+    info.textContent = list.length + (list.length === 1 ? " GPU" : " GPUs") + ", " + busy + " busy";
+  } else {
+    info.textContent = list.length + (list.length === 1 ? " process" : " processes");
+  }
+  td.append(arrow, a, info);
+  if (!list[0].online) {
+    const b = document.createElement("span");
+    b.className = "badge off";
+    b.textContent = "offline";
+    td.appendChild(b);
+  }
+  tr.appendChild(td);
+  const toggle = () => {
+    if (state.collapsed.has(host)) state.collapsed.delete(host); else state.collapsed.add(host);
+    saveUi();
+    draw();
+  };
+  tr.onclick = toggle;
+  tr.onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); } };
+  return tr;
 }
 
 function renderTable(name, rows) {
@@ -183,16 +253,30 @@ function renderTable(name, rows) {
   }
   if (name === "proc") $("procNote").textContent = note;
 
+  const grouped = !!T.group && state.group;
+  let groups = null;
+  if (grouped) {
+    const byHost = new Map();
+    for (const r of rows) {
+      if (!byHost.has(r.hostname)) byHost.set(r.hostname, []);
+      byHost.get(r.hostname).push(r);
+    }
+    const hdir = s.k === "hostname" ? s.dir : 1;
+    groups = [...byHost.entries()].sort((a, b) => hdir * cmp(a[0], b[0], "s"));
+    rows = groups.flatMap(g => g[1]);
+  }
+  rows.forEach((r, i) => { r._n = i + 1; });
+
   const thead = document.createElement("thead"), hr = document.createElement("tr");
   for (const c of T.cols) {
     const th = document.createElement("th");
-    th.className = c.t;
+    th.className = c.t + (c.nosort ? " ns" : "");
     th.textContent = c.l + " ";
     const ar = document.createElement("span");
     ar.className = "ar";
     ar.textContent = c.k === s.k ? (s.dir > 0 ? "\u25b2" : "\u25bc") : "";
     th.appendChild(ar);
-    th.onclick = () => {
+    if (!c.nosort) th.onclick = () => {
       if (T.sort.k === c.k) T.sort.dir = -T.sort.dir; else T.sort = {k: c.k, dir: c.t === "n" ? -1 : 1};
       draw();
     };
@@ -200,20 +284,24 @@ function renderTable(name, rows) {
   }
   thead.appendChild(hr);
 
+  const focused = document.activeElement && table.contains(document.activeElement) ? document.activeElement.dataset.host : null;
   const tbody = document.createElement("tbody");
   const frag = document.createDocumentFragment();
-  for (const r of rows) {
+  const rowEl = r => {
     const tr = document.createElement("tr");
     if (!r.online) tr.className = "off";
     for (const c of T.cols) {
       const td = document.createElement("td");
       const v = r[c.k];
       const cls = [c.t === "n" ? "n" : ""];
+      if (c.num) cls.push("num");
       if (c.hot && v != null && v >= c.hot) cls.push("hot");
       if (c.warm && v != null && v >= c.warm) cls.push("warm");
       if (c.cmd) cls.push("cmd");
       td.className = cls.join(" ").trim();
-      if (c.host) {
+      if (c.num) {
+        td.textContent = v;
+      } else if (c.host) {
         const a = document.createElement("a");
         a.className = "host";
         a.textContent = v;
@@ -231,10 +319,23 @@ function renderTable(name, rows) {
       }
       tr.appendChild(td);
     }
-    frag.appendChild(tr);
+    return tr;
+  };
+  if (grouped) {
+    for (const [host, list] of groups) {
+      const collapsed = state.collapsed.has(host) && !q;
+      frag.appendChild(groupRow(T, name, host, list, collapsed));
+      if (!collapsed) for (const r of list) frag.appendChild(rowEl(r));
+    }
+  } else {
+    for (const r of rows) frag.appendChild(rowEl(r));
   }
   tbody.appendChild(frag);
   table.replaceChildren(thead, tbody);
+  if (focused) {
+    const again = [...tbody.querySelectorAll("tr.grp")].find(x => x.dataset.host === focused);
+    if (again) again.focus({preventScroll: true});
+  }
   if (!rows.length) {
     const wrap = table.parentElement;
     let e = wrap.querySelector(".empty");
@@ -274,6 +375,8 @@ function renderSummary() {
 
 function draw() {
   const rows = buildRows();
+  $("grp").checked = state.group;
+  $("collapseAll").disabled = $("expandAll").disabled = !state.group;
   renderSummary();
   renderTable("gpu", rows.gpu);
   renderTable("proc", rows.proc);
@@ -306,6 +409,9 @@ function schedule() {
 }
 document.addEventListener("visibilitychange", () => { schedule(); if (!document.hidden) refresh(); });
 $("q").addEventListener("input", e => { state.q = e.target.value.trim().toLowerCase(); draw(); });
+$("grp").addEventListener("change", e => { state.group = e.target.checked; saveUi(); draw(); });
+$("collapseAll").addEventListener("click", () => { state.collapsed = new Set(state.hosts.map(h => h.hostname)); saveUi(); draw(); });
+$("expandAll").addEventListener("click", () => { state.collapsed.clear(); saveUi(); draw(); });
 
 /* ---------- history dialog ---------- */
 const COLORS = ["#6ea8fe", "#4cc38a", "#f0b24a", "#e5707e", "#b79cff", "#4fd1d9", "#e8a0e0", "#a3d65c"];
