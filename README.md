@@ -39,3 +39,21 @@ The agent that sends snapshots is not part of this repo yet; until it exists, on
 `agent.py` runs on each GPU server. Every 10 s it reads the GPUs (`nvidia-smi`) and the processes using them (`ps`: user, %CPU, command) and pushes one snapshot to the hub with that host's token. It only makes outbound connections. `python3 agent.py --print` shows what it would send without sending anything, which is a good first check on a new server.
 
 To make one machine both the hub and an agent, run `sudo bash install-fleet.sh` from the repo folder. It creates the `gpuhub` and `gpuagent` service users, installs everything to `/opt/gpu-fleet`, generates a token for this host, writes the configs under `/etc/gpu-hub` and `/etc/gpu-agent`, starts the `gpu-hub` and `gpu-agent` services, and waits until GPU data reaches the hub. It listens on `127.0.0.1:8091` by default (the old dashboard keeps port 8090); set `HUB_PORT` and `HUB_LISTEN` to change that. It is safe to re-run, and `sudo bash install-fleet.sh --uninstall` removes the services while keeping history and tokens. Run the tests with `python3 -m unittest test_agent test_hub`.
+
+### Login and access log (Caddy)
+
+The hub itself has no login, so it listens on `127.0.0.1` only. `install-proxy.sh` puts Caddy in front of it with HTTPS, a per-user password and an access log that records who opened the dashboard.
+
+```bash
+sudo bash install-proxy.sh --user alice          # asks for a password (12+ characters)
+# open https://<server-ip>:8443/
+```
+
+Options: `--name ADDR` (address in the certificate, default: first IP of the machine), `--port` (default 8443), `--uninstall`.
+
+- Agents on other machines post to `https://<hub>:8443/api/ingest`. That path is outside the login and uses the per-host token.
+- The certificate comes from Caddy's own CA (`tls internal`). Browsers warn until the root certificate is trusted. The installer copies it to `/root/gpu-hub-root-ca.crt`.
+- Users: `sudo ./dashboard-users.sh add|passwd|remove|list NAME`. The last user cannot be removed.
+- Who logged in: `sudo ./dashboard-users.sh logins [DAYS]` (per user: requests, last seen, IP; wrong-password attempts per IP) and `sudo ./dashboard-users.sh log [N]`. Logs are kept 90 days at `/var/log/caddy/gpu-hub-access.log`.
+- Not included: two-factor login, lockout after failed attempts. The log records failed attempts but not the username that was tried.
+- `bash test_proxy.sh` checks the scripts with a stand-in `caddy`. It cannot check Caddy syntax; the installer runs the server's own `caddy validate` and rolls back if it fails.
