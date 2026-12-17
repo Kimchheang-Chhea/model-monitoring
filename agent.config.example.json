@@ -1,0 +1,8 @@
+{
+  "hub_url": "http://127.0.0.1:8091/api/ingest",
+  "token": "paste-this-host-token-from-the-hub-tokens-file",
+  "hostname": "",
+  "interval_seconds": 10,
+  "timeout_seconds": 5,
+  "ca_file": ""
+}
