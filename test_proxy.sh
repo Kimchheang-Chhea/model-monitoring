@@ -28,7 +28,7 @@ esac
 EOF
 chmod +x "$W/bin/caddy"
 export PATH="$W/bin:$PATH"
-export GPU_USER_PASSWORD='correct-horse-battery'
+export GPU_USER_PASSWORD='correct-horse-9'
 
 fails=0; n=0
 ok()   { n=$((n+1)); echo "PASS $1"; }
@@ -52,7 +52,7 @@ check "hub proxied on its configured port" "grep -q 'reverse_proxy 127.0.0.1:809
 check "ingest path is outside the login" "awk '/handle @ingest/,/^    }/' $R/etc/caddy/gpu-hub.caddy | grep -q reverse_proxy && ! awk '/handle @ingest/,/^    }/' $R/etc/caddy/gpu-hub.caddy | grep -q basic_auth"
 check "log rotation keeps 90 days" "grep -q 'roll_keep_for 2160h' $R/etc/caddy/gpu-hub.caddy"
 check "users file mode 640" "[[ \$(stat -c %a $R/etc/caddy/gpu-hub.users) == 640 ]]"
-check "password is stored hashed, never in clear" "! grep -rq 'correct-horse-battery' $R"
+check "password is stored hashed, never in clear" "! grep -rq 'correct-horse-9' $R"
 check "users file has 'alice <bcrypt hash>'" "grep -qE '^alice \\\$2a\\\$14\\\$' $R/etc/caddy/gpu-hub.users"
 
 # 2 re-run is idempotent
@@ -104,7 +104,11 @@ check "rejects a bad --name" "[[ $rc -ne 0 ]]"
 new_root; out=$(proxy --port 99999 --name 1.2.3.4 --user alice 2>&1); rc=$?
 check "rejects a bad --port" "[[ $rc -ne 0 ]]"
 new_root; out=$(GPU_USER_PASSWORD=short proxy --name 1.2.3.4 --user alice 2>&1); rc=$?
-check "rejects a short password" "[[ $rc -ne 0 ]] && grep -q 'at least 12' <<<\"\$out\""
+check "rejects a short password (under 6)" "[[ $rc -ne 0 ]] && grep -q 'at least 6' <<<\"\$out\""
+new_root; out=$(GPU_USER_PASSWORD=abcdefgh proxy --name 1.2.3.4 --user alice 2>&1); rc=$?
+check "rejects a password with no number" "[[ $rc -ne 0 ]] && grep -q 'at least one number' <<<\"\$out\""
+new_root; out=$(GPU_USER_PASSWORD=abc123 proxy --name 1.2.3.4 --user alice 2>&1); rc=$?
+check "accepts 6 characters with a number" "[[ $rc -eq 0 ]]"
 new_root; out=$(proxy --name 1.2.3.4 --user 'Alice Smith' 2>&1); rc=$?
 check "rejects an invalid user name" "[[ $rc -ne 0 ]]"
 
@@ -114,7 +118,7 @@ U="$R/etc/caddy/gpu-hub.users"
 du() { GPU_TEST_MODE=1 GPU_NO_RELOAD=1 GPU_USERS_FILE="$U" bash "$HERE/dashboard-users.sh" "$@"; }
 out=$(du add bob 2>&1); check "add a second user" "[[ \$(du list | tr '\n' ' ') == 'alice bob ' ]]"
 out=$(du add bob 2>&1); rc=$?; check "adding an existing user is refused" "[[ $rc -ne 0 ]] && grep -q 'already exists' <<<\"\$out\""
-before=$(grep '^bob ' "$U"); GPU_USER_PASSWORD='another-long-password' du passwd bob >/dev/null 2>&1
+before=$(grep '^bob ' "$U"); GPU_USER_PASSWORD='another-pass-7' du passwd bob >/dev/null 2>&1
 check "passwd changes the hash" "[[ \$(grep '^bob ' $U) != '$before' ]] && [[ \$(grep -c '^bob ' $U) -eq 1 ]]"
 out=$(du passwd nobody 2>&1); rc=$?; check "passwd for an unknown user is refused" "[[ $rc -ne 0 ]]"
 du remove bob >/dev/null 2>&1; check "remove a user" "[[ \$(du list | tr '\n' ' ') == 'alice ' ]]"

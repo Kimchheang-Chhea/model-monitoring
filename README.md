@@ -45,7 +45,7 @@ To make one machine both the hub and an agent, run `sudo bash install-fleet.sh` 
 The hub itself has no login, so it listens on `127.0.0.1` only. `install-proxy.sh` puts Caddy in front of it with HTTPS, a per-user password and an access log that records who opened the dashboard.
 
 ```bash
-sudo bash install-proxy.sh --user alice          # asks for a password (12+ characters)
+sudo bash install-proxy.sh --user alice          # asks for a password (6+ characters, with a number)
 # open https://<server-ip>:8443/
 ```
 

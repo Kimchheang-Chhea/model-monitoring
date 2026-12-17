@@ -15,7 +15,7 @@ USERS_FILE=${GPU_USERS_FILE:-/etc/caddy/gpu-hub.users}
 LOG_FILE=${GPU_ACCESS_LOG:-/var/log/caddy/gpu-hub-access.log}
 NO_RELOAD=${GPU_NO_RELOAD:-0}     # 1 = do not validate/reload Caddy (used by install-proxy.sh and tests)
 TEST_MODE=${GPU_TEST_MODE:-0}     # 1 = allow running without root and without the caddy group (tests only)
-MIN_PW=12
+MIN_PW=6
 
 die() { echo "error: $*" >&2; exit 1; }
 say() { echo "==> $*"; }
@@ -33,12 +33,13 @@ read_password() {
   else
     [[ -t 0 ]] || die "no terminal to prompt on: set GPU_USER_PASSWORD"
     local a b
-    read -rsp "Password for $1 (min $MIN_PW characters): " a; echo
+    read -rsp "Password for $1 (min $MIN_PW characters, with a number): " a; echo
     read -rsp "Repeat password: " b; echo
     [[ $a == "$b" ]] || die "passwords do not match"
     PW=$a
   fi
   [[ ${#PW} -ge $MIN_PW ]] || die "password must be at least $MIN_PW characters"
+  [[ $PW == *[0-9]* ]] || die "password must contain at least one number"
 }
 
 hash_password() {

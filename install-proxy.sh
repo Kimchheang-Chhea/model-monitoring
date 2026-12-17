@@ -98,7 +98,7 @@ existing_users=0
 PW=${GPU_USER_PASSWORD:-}
 if [[ -n $FIRST_USER && -z $PW ]]; then
   [[ -t 0 ]] || die "no terminal to ask for the password: set GPU_USER_PASSWORD"
-  read -rsp "Password for dashboard user '$FIRST_USER' (min 12 characters): " PW; echo
+  read -rsp "Password for dashboard user '$FIRST_USER' (min 6 characters, with a number): " PW; echo
   read -rsp "Repeat password: " PW2; echo
   [[ $PW == "$PW2" ]] || die "passwords do not match"
 fi
