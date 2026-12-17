@@ -67,6 +67,8 @@ On the new server (needs `agent.py`, `install-agent.sh` and the hub's root certi
 
 ### Metrics in the history window
 
+The button at the top right switches between light and dark mode. The first visit follows the operating system setting, and your choice is remembered in that browser afterwards.
+
 Clicking a host name opens its history window. The **Metrics** button there opens a panel of checkboxes (47 metrics in 8 groups) and shows one chart per ticked metric. The main dashboard is unchanged.
 
 - Per GPU: utilisation (GPU, memory controller, video encoder and decoder), memory, temperature (GPU and memory), power draw and limit, fan, shader and memory clocks, performance state, throttle reasons, ECC errors, retired pages, PCIe generation and width.

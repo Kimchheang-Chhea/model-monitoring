@@ -4,9 +4,16 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#0e1013">
+<script>
+/* Apply the saved theme before first paint so there is no flash. Default: follow the OS. */
+(function(){var t=null;try{t=JSON.parse(localStorage.getItem("gpuhub.theme"));}catch(e){}
+if(t!=="light"&&t!=="dark")t=(window.matchMedia&&matchMedia("(prefers-color-scheme: light)").matches)?"light":"dark";
+document.documentElement.setAttribute("data-theme",t);})();
+</script>
 <title>GPU Monitoring</title>
 <style>
-:root{--bg:#0e1013;--panel:#14171c;--head:#1a1e25;--line:#262b33;--text:#d7dce3;--muted:#8b94a1;--accent:#6ea8fe;--hot:#5c1f24;--hottext:#ffb3b3;--warm:#f0b24a;--ok:#4cc38a;--bad:#e5707e}
+:root,:root[data-theme="dark"]{color-scheme:dark;--bg:#0e1013;--panel:#14171c;--head:#1a1e25;--line:#262b33;--text:#d7dce3;--muted:#8b94a1;--accent:#6ea8fe;--hot:#5c1f24;--hottext:#ffb3b3;--warm:#f0b24a;--ok:#4cc38a;--bad:#e5707e;--hover:#181c23;--okbg:#12362a;--badbg:#3a1c22;--panel2:#12161c;--backdrop:rgba(0,0,0,.6)}
+:root[data-theme="light"]{color-scheme:light;--bg:#f5f6f8;--panel:#ffffff;--head:#eef0f4;--line:#d5d9e0;--text:#1c2128;--muted:#5d6672;--accent:#0b63d1;--hot:#fbd5d8;--hottext:#8a1620;--warm:#9a5b00;--ok:#16794c;--bad:#b4232f;--hover:#f0f3f8;--okbg:#d9f2e5;--badbg:#fbdfe2;--panel2:#f3f5f9;--backdrop:rgba(20,25,35,.45)}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--text);font:13px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
 header{display:flex;flex-wrap:wrap;gap:12px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--line);position:sticky;top:0;background:var(--bg);z-index:5}
@@ -15,6 +22,9 @@ h2{font-size:16px;margin:22px 0 8px;font-weight:600}
 main{padding:0 16px 40px}
 #q{flex:1 1 260px;max-width:460px;background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:7px 10px;font:inherit}
 #q:focus{outline:1px solid var(--accent)}
+#theme{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:6px 10px;font:inherit;cursor:pointer}
+#theme:hover{border-color:var(--accent)}
+#theme:focus-visible{outline:1px solid var(--accent)}
 #status{margin-left:auto;color:var(--muted);font-size:12px}
 #status.err{color:var(--bad)}
 #summary{display:flex;flex-wrap:wrap;gap:10px;margin:14px 0 0}
@@ -30,7 +40,7 @@ th{position:sticky;top:0;background:var(--head);color:var(--muted);font-weight:6
 th:hover{color:var(--text)}
 th .ar{display:inline-block;width:10px;color:var(--accent)}
 td.n,th.n{text-align:right}
-tbody tr:hover{background:#181c23}
+tbody tr:hover{background:var(--hover)}
 tr.off td{opacity:.45}
 td.hot{background:var(--hot);color:var(--hottext)}
 td.warm{color:var(--warm)}
@@ -38,8 +48,8 @@ td.cmd{max-width:520px;overflow:hidden;text-overflow:ellipsis;font-family:ui-mon
 a.host{color:var(--accent);cursor:pointer;text-decoration:none}
 a.host:hover{text-decoration:underline}
 .badge{display:inline-block;padding:1px 8px;border-radius:10px;font-size:11px}
-.badge.on{background:#12362a;color:var(--ok)}
-.badge.off{background:#3a1c22;color:var(--bad)}
+.badge.on{background:var(--okbg);color:var(--ok)}
+.badge.off{background:var(--badbg);color:var(--bad)}
 .empty{padding:18px;color:var(--muted)}
 .note{color:var(--muted);font-size:12px;margin:6px 2px 0}
 .tool{display:flex;align-items:center;gap:6px;color:var(--muted);font-size:12px;cursor:pointer;user-select:none}
@@ -49,7 +59,7 @@ a.host:hover{text-decoration:underline}
 th.ns{cursor:default}
 th.ns:hover{color:var(--muted)}
 dialog{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:0;width:min(900px,95vw)}
-dialog::backdrop{background:rgba(0,0,0,.6)}
+dialog::backdrop{background:var(--backdrop)}
 .dh{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--line)}
 .dh b{font-size:15px;margin-right:auto}
 .dh select,.dh button{background:var(--head);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:5px 10px;font:inherit;cursor:pointer}
@@ -59,7 +69,7 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
 canvas{width:100%;height:170px;display:block}
 .dh .tb2{background:var(--head);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:5px 10px;font:inherit;cursor:pointer}
 .dh .tb2[aria-expanded="true"]{border-color:var(--accent);color:var(--accent)}
-#hPanel{padding:10px 16px;border-bottom:1px solid var(--line);max-height:42vh;overflow:auto;background:#12161c}
+#hPanel{padding:10px 16px;border-bottom:1px solid var(--line);max-height:42vh;overflow:auto;background:var(--panel2)}
 #hPanel[hidden]{display:none}
 .pbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:8px}
 .pbar button{background:var(--head);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:3px 10px;font:inherit;font-size:12px;cursor:pointer}
@@ -81,6 +91,7 @@ canvas{width:100%;height:170px;display:block}
   <h1>GPU Monitoring</h1>
   <input id="q" type="search" placeholder="Filter by host, GPU, user, command..." aria-label="Filter rows" autocomplete="off">
   <span id="status">Loading...</span>
+  <button id="theme" type="button" aria-label="Switch between light and dark mode"></button>
 </header>
 <main>
   <div id="summary"></div>
@@ -353,6 +364,21 @@ function schedule() {
   if (!document.hidden) timer = setInterval(refresh, REFRESH_MS);
 }
 document.addEventListener("visibilitychange", () => { schedule(); if (!document.hidden) refresh(); });
+function applyTheme(t, save) {
+  document.documentElement.setAttribute("data-theme", t);
+  const b = $("theme");
+  b.textContent = t === "dark" ? "\u2600 Light" : "\u263E Dark";
+  b.title = t === "dark" ? "Switch to light mode" : "Switch to dark mode";
+  const m = document.querySelector('meta[name="theme-color"]');
+  if (m) m.setAttribute("content", t === "dark" ? "#0e1013" : "#f5f6f8");
+  if (save) store.set("theme", t);
+}
+applyTheme(document.documentElement.getAttribute("data-theme") || "dark", false);
+$("theme").addEventListener("click", () => {
+  applyTheme(document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark", true);
+  const dlg = document.querySelector("dialog");
+  if (dlg && dlg.open && histHost) loadHistory();   // charts are canvas: redraw with the new colours
+});
 $("q").addEventListener("input", e => { state.q = e.target.value.trim().toLowerCase(); draw(); });
 
 /* ---------- history dialog ---------- */
@@ -381,7 +407,8 @@ function drawChart(canvas, series, ymax, suffix, t0, t1) {
   c.scale(dpr, dpr);
   const L = 46, R = 8, T = 8, B = 20, pw = w - L - R, ph = h - T - B;
   c.font = "11px system-ui, sans-serif";
-  c.strokeStyle = "#262b33"; c.fillStyle = "#8b94a1"; c.lineWidth = 1;
+  const cs = getComputedStyle(document.documentElement);
+  c.strokeStyle = cs.getPropertyValue("--line").trim(); c.fillStyle = cs.getPropertyValue("--muted").trim(); c.lineWidth = 1;
   for (let i = 0; i <= 4; i++) {
     const y = T + ph - ph * i / 4;
     c.beginPath(); c.moveTo(L, y); c.lineTo(w - R, y); c.stroke();
